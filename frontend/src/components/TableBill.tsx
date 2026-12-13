@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Receipt, Loader2, CreditCard } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { formatCOP } from '../lib/format';
@@ -19,7 +19,10 @@ const STATUS_LABEL: Record<string, string> = {
   DELIVERED: 'Servido',
 };
 
-const remainingOf = (o: Order) => o.total - (o.payments ?? []).reduce((sum, p) => sum + p.amount, 0);
+// Prices are floats, so 0.30 - 0.10 is 0.19999999999999998; the API only
+// accepts two decimals. Round every balance to cents before using it.
+const toCents = (n: number) => Math.round(n * 100) / 100;
+const remainingOf = (o: Order) => toCents(o.total - (o.payments ?? []).reduce((sum, p) => sum + p.amount, 0));
 
 /**
  * The open bill of one table. Charging pays each open order's balance; the
@@ -36,10 +39,26 @@ export const TableBill: React.FC<{
   const [paying, setPaying] = useState(false);
   const [error, setError] = useState('');
 
+  // The table this component is showing right now. A response for any other
+  // table (the waiter switched while it was loading) is thrown away.
+  const currentTable = useRef(tableId);
+  currentTable.current = tableId;
+
+  // The API filters by table, so the bill is complete however many open
+  // orders the rest of the branch has.
   const load = useCallback(async () => {
-    const res = await apiFetch<{ data: Order[] }>(`/branches/${branchId}/orders?status=${OPEN}&limit=100`);
-    setOrders(res.data.filter((o) => o.tableId === tableId));
+    const forTable = tableId;
+    const res = await apiFetch<{ data: Order[] }>(
+      `/branches/${branchId}/orders?tableId=${forTable}&status=${OPEN}&limit=100`,
+    );
+    if (currentTable.current === forTable) setOrders(res.data);
   }, [branchId, tableId]);
+
+  // Switching tables empties the bill at once, so the previous table's
+  // orders can never be charged while the new ones load.
+  useEffect(() => {
+    setOrders([]);
+  }, [tableId]);
 
   useEffect(() => {
     setError('');
@@ -48,7 +67,7 @@ export const TableBill: React.FC<{
 
   if (orders.length === 0) return null;
 
-  const due = orders.reduce((sum, o) => sum + remainingOf(o), 0);
+  const due = toCents(orders.reduce((sum, o) => sum + remainingOf(o), 0));
 
   const charge = async () => {
     if (!window.confirm(`¿Cobrar ${formatCOP(due)} a esta mesa?`)) return;
