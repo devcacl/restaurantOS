@@ -1,9 +1,11 @@
-import { Injectable, Module } from '@nestjs/common';
-import { Controller, Get, Patch, Param, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { Injectable, Module, NotFoundException } from '@nestjs/common';
+import { Controller, Get, Patch, Param, Query } from '@nestjs/common';
+import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { PrismaService } from '../../prisma/prisma.service';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
+import { PUBLIC_USER_SELECT } from '../auth/user-context';
 
 @Injectable()
 export class AuditService {
@@ -11,7 +13,7 @@ export class AuditService {
 
   async getAuditLogs(restaurantId: string, query: { page?: number; limit?: number; entity?: string; action?: string }) {
     const page = Number(query.page) || 1;
-    const limit = Number(query.limit) || 50;
+    const limit = Math.min(Number(query.limit) || 50, 100);
     const skip = (page - 1) * limit;
 
     const where: any = { restaurantId };
@@ -21,7 +23,7 @@ export class AuditService {
     const [items, total] = await Promise.all([
       this.prisma.auditLog.findMany({
         where,
-        include: { user: true },
+        include: { user: { select: PUBLIC_USER_SELECT } },
         skip,
         take: limit,
         orderBy: { createdAt: 'desc' },
@@ -53,11 +55,14 @@ export class AuditService {
     return { data };
   }
 
-  async markNotificationRead(id: string) {
-    return this.prisma.notification.update({
-      where: { id },
+  async markNotificationRead(id: string, userId: string) {
+    // Scoped to the caller: you can only mark your own notifications.
+    const { count } = await this.prisma.notification.updateMany({
+      where: { id, userId },
       data: { isRead: true, readAt: new Date() },
     });
+    if (count === 0) throw new NotFoundException('Notification not found');
+    return { id };
   }
 
   async markAllNotificationsRead(userId: string) {
@@ -69,13 +74,13 @@ export class AuditService {
 }
 
 @ApiTags('Audit Logs & Notifications')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@TenantProtected()
 @Controller()
 export class AuditController {
   constructor(private auditService: AuditService) {}
 
   @ApiOperation({ summary: 'Get restaurant audit logs' })
+  @RequirePermissions('audit.read')
   @Get('restaurants/:restaurantId/audit-logs')
   async getAuditLogs(
     @Param('restaurantId') restaurantId: string,
@@ -103,8 +108,8 @@ export class AuditController {
 
   @ApiOperation({ summary: 'Mark single notification as read' })
   @Patch('notifications/:id/read')
-  async markRead(@Param('id') id: string) {
-    const data = await this.auditService.markNotificationRead(id);
+  async markRead(@Param('id') id: string, @CurrentUser('userId') userId: string) {
+    const data = await this.auditService.markNotificationRead(id, userId);
     return { data };
   }
 

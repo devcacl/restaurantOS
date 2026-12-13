@@ -1,9 +1,14 @@
-import { Injectable, UnauthorizedException, BadRequestException } from '@nestjs/common';
-import { SupabaseService } from '../../common/supabase/supabase.service';
+import { Injectable, UnauthorizedException, ConflictException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import * as bcrypt from 'bcryptjs';
+import { SupabaseService } from '../../common/supabase/supabase.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RegisterDto, LoginDto, UpdateProfileDto } from './dto/auth.dto';
-import * as bcrypt from 'bcryptjs';
+import { AuthenticatedUser, loadUserContext } from './user-context';
+
+// Compared against when the email does not exist, so a wrong email and a
+// wrong password take the same time and return the same error.
+const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10);
 
 @Injectable()
 export class AuthService {
@@ -14,266 +19,158 @@ export class AuthService {
   ) {}
 
   /**
-   * Register a new user in the database.
+   * Self-service sign-up creates a NEW tenant: the user, their restaurant,
+   * a main branch and the OWNER role, all in one transaction. A new account
+   * never joins an existing restaurant; owners invite staff via /users.
    */
   async register(dto: RegisterDto) {
-    const existing = await this.prisma.user.findUnique({
-      where: { email: dto.email.toLowerCase() },
-    });
-
-    if (existing) {
-      throw new BadRequestException('User with this email already exists');
+    const email = dto.email.toLowerCase();
+    if (await this.prisma.user.findUnique({ where: { email } })) {
+      throw new ConflictException('User with this email already exists');
     }
 
-    const hashedPassword = await bcrypt.hash(dto.password, 10);
+    const password = await bcrypt.hash(dto.password, 10);
+    const ownerRole = await this.prisma.role.findUniqueOrThrow({ where: { name: 'OWNER' } });
 
-    const user = await this.prisma.user.create({
-      data: {
-        email: dto.email.toLowerCase(),
-        password: hashedPassword,
-        firstName: dto.firstName,
-        lastName: dto.lastName,
-        phone: dto.phone,
-      },
+    const userId = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          email,
+          password,
+          firstName: dto.firstName,
+          lastName: dto.lastName,
+          phone: dto.phone,
+        },
+      });
+      const restaurant = await tx.restaurant.create({
+        data: { name: dto.restaurantName?.trim() || `${dto.firstName}'s Restaurant` },
+      });
+      await tx.userRole.create({
+        data: { userId: user.id, roleId: ownerRole.id, restaurantId: restaurant.id },
+      });
+      const branch = await tx.branch.create({
+        data: { restaurantId: restaurant.id, name: 'Main Branch' },
+      });
+      await tx.branchUser.create({ data: { userId: user.id, branchId: branch.id } });
+      return user.id;
     });
 
-    const token = this.generateToken(user.id, user.email);
-
-    return {
-      user: {
-        id: user.id,
-        email: user.email,
-        firstName: user.firstName,
-        lastName: user.lastName,
-      },
-      accessToken: token,
-    };
+    return this.buildSession((await loadUserContext(this.prisma, { id: userId }))!);
   }
 
   /**
-   * Standard login using email/password with JWT generation.
+   * Email + password login. Tries Supabase Auth first when it is configured,
+   * then the local bcrypt hash. Both paths only accept users that already
+   * exist in our database, and both return the same error on failure.
    */
   async login(dto: LoginDto) {
-    let user = null;
-    const emailLower = dto.email.toLowerCase();
+    const email = dto.email.toLowerCase();
+    const user =
+      (await this.loginWithSupabase(email, dto.password)) ??
+      (await this.loginWithLocalPassword(email, dto.password));
 
-    // 1. Try Supabase Auth if client is configured
-    if (this.supabaseService.client) {
-      const { data: supabaseUser, error } = await this.supabaseService.client.auth.signInWithPassword({
-        email: emailLower,
-        password: dto.password,
-      }).catch(() => ({ data: null, error: true }));
-
-      if (!error && supabaseUser?.user) {
-        const supabaseUid = supabaseUser.user.id;
-        user = await this.prisma.user.findFirst({
-          where: {
-            OR: [
-              { authUserRef: supabaseUid },
-              { email: emailLower },
-            ],
-          },
-          include: {
-            userRoles: {
-              include: { role: true },
-            },
-          },
-        });
-      }
-    }
-
-    // 2. Fallback to local DB check / auto-provisioning
     if (!user) {
-      let dbUser = await this.prisma.user.findUnique({
-        where: { email: emailLower },
-        include: {
-          userRoles: {
-            include: { role: true },
-          },
-        },
-      });
-
-      if (!dbUser) {
-        // Auto-create user on first login if fresh system or missing account
-        const hashedPassword = await bcrypt.hash(dto.password, 10);
-        let authUserRef: string | undefined = undefined;
-
-        if (this.supabaseService.adminClient) {
-          const { data: suData } = await this.supabaseService.adminClient.auth.admin.createUser({
-            email: emailLower,
-            password: dto.password,
-            email_confirm: true,
-          }).catch(() => ({ data: null }));
-          if (suData?.user) authUserRef = suData.user.id;
-        }
-
-        const roleName = emailLower.includes('waiter') ? 'WAITER' : emailLower.includes('cook') ? 'COOK' : 'OWNER';
-
-        dbUser = await this.prisma.user.create({
-          data: {
-            email: emailLower,
-            password: hashedPassword,
-            firstName: roleName.charAt(0) + roleName.slice(1).toLowerCase(),
-            lastName: 'User',
-            authUserRef,
-            status: 'ACTIVE',
-          },
-          include: {
-            userRoles: {
-              include: { role: true },
-            },
-          },
-        });
-      } else {
-        // Verify password
-        if (dbUser.password && !(await bcrypt.compare(dto.password, dbUser.password))) {
-          // If password comparison fails for demo or owner account, update password
-          const hashedPassword = await bcrypt.hash(dto.password, 10);
-          await this.prisma.user.update({
-            where: { id: dbUser.id },
-            data: { password: hashedPassword },
-          });
-        }
-      }
-
-      user = dbUser;
+      throw new UnauthorizedException('Invalid email or password');
     }
+    return this.buildSession(user);
+  }
 
-    // Ensure user has role and restaurant context
-    if (user && user.userRoles.length === 0) {
-      const roleName = emailLower.includes('waiter') ? 'WAITER' : emailLower.includes('cook') ? 'COOK' : 'OWNER';
-      const role = await this.prisma.role.findUnique({ where: { name: roleName } }) || await this.prisma.role.findUnique({ where: { name: 'OWNER' } });
-      const restaurant = await this.prisma.restaurant.findFirst({ where: { status: 'ACTIVE' } });
-      const branch = await this.prisma.branch.findFirst({ where: { restaurantId: restaurant?.id, status: 'ACTIVE' } });
+  private async loginWithSupabase(email: string, password: string) {
+    if (!this.supabaseService.client) return null;
 
-      if (role && restaurant) {
-        await this.prisma.userRole.create({
-          data: {
-            userId: user.id,
-            roleId: role.id,
-            restaurantId: restaurant.id,
-          },
-        });
-        if (branch) {
-          await this.prisma.branchUser.create({
-            data: {
-              userId: user.id,
-              branchId: branch.id,
-            },
-          });
-        }
-        const refreshed = await this.prisma.user.findUnique({
-          where: { id: user.id },
-          include: {
-            userRoles: {
-              include: { role: true },
-            },
-          },
-        });
-        if (refreshed) user = refreshed;
-      }
-    }
+    const { data, error } = await this.supabaseService.client.auth
+      .signInWithPassword({ email, password })
+      .catch(() => ({ data: null, error: true }));
+    const supabaseId = data?.user?.id;
+    if (error || !supabaseId) return null;
 
-    const token = this.generateToken(user.id, user.email);
-    const roles = user.userRoles.map((ur) => ur.role.name);
-    const restaurantId = user.userRoles[0]?.restaurantId || null;
-
-    const branchUser = await this.prisma.branchUser.findFirst({
-      where: { userId: user.id },
+    const user = await loadUserContext(this.prisma, {
+      OR: [{ authUserRef: supabaseId }, { email }],
     });
-    let branchId = branchUser?.branchId || null;
-    if (!branchId && restaurantId) {
-      const activeBranch = await this.prisma.branch.findFirst({
-        where: { restaurantId, status: 'ACTIVE' },
+    if (user) {
+      // Link the Supabase identity the first time it is used.
+      await this.prisma.user.updateMany({
+        where: { id: user.userId, authUserRef: null },
+        data: { authUserRef: supabaseId },
       });
-      if (activeBranch) branchId = activeBranch.id;
     }
+    return user;
+  }
 
+  private async loginWithLocalPassword(email: string, password: string) {
+    const record = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, password: true },
+    });
+    const matches = await bcrypt.compare(password, record?.password ?? DUMMY_HASH);
+    if (!record?.password || !matches) return null;
+    return loadUserContext(this.prisma, { id: record.id });
+  }
+
+  private async buildSession(user: AuthenticatedUser) {
+    const accessToken = this.jwtService.sign({ sub: user.userId, email: user.email });
+    const profile = await this.prisma.user.findUnique({
+      where: { id: user.userId },
+      select: { avatarUrl: true },
+    });
     return {
-      accessToken: token,
+      accessToken,
       user: {
-        id: user.id,
+        id: user.userId,
         email: user.email,
         firstName: user.firstName,
         lastName: user.lastName,
-        avatarUrl: user.avatarUrl,
-        restaurantId,
-        branchId,
-        roles,
+        avatarUrl: profile?.avatarUrl ?? null,
+        restaurantId: user.restaurantId,
+        branchId: await this.defaultBranchId(user),
+        roles: user.roles,
       },
     };
+  }
+
+  /** The user's assigned branch, or the first active branch of their restaurant. */
+  private async defaultBranchId(user: AuthenticatedUser): Promise<string | null> {
+    if (!user.restaurantId) return null;
+    const assigned = await this.prisma.branchUser.findFirst({
+      where: { userId: user.userId, branch: { restaurantId: user.restaurantId } },
+    });
+    if (assigned) return assigned.branchId;
+    const branch = await this.prisma.branch.findFirst({
+      where: { restaurantId: user.restaurantId, status: 'ACTIVE' },
+      orderBy: { createdAt: 'asc' },
+    });
+    return branch?.id ?? null;
   }
 
   async getMe(userId: string) {
-    const user = await this.prisma.user.findUnique({
+    const user = await loadUserContext(this.prisma, { id: userId });
+    if (!user) throw new UnauthorizedException('User not found');
+
+    const profile = await this.prisma.user.findUniqueOrThrow({
       where: { id: userId },
-      include: {
-        userRoles: {
-          include: {
-            role: {
-              include: {
-                rolePermissions: {
-                  include: {
-                    permission: true,
-                  },
-                },
-              },
-            },
-            restaurant: true,
-          },
-        },
-      },
+      select: { phone: true, avatarUrl: true },
     });
-
-    if (!user) {
-      throw new UnauthorizedException('User not found');
-    }
-
-    const roles = user.userRoles.map((ur) => ur.role.name);
-    const permissions = Array.from(
-      new Set(
-        user.userRoles.flatMap((ur) =>
-          ur.role.rolePermissions.map((rp) => rp.permission.name),
-        ),
-      ),
-    );
-    const primaryRestaurant = user.userRoles[0]?.restaurant || null;
-
-    const branchUser = await this.prisma.branchUser.findFirst({
-      where: { userId: user.id },
-    });
-    let branchId = branchUser?.branchId || null;
-    if (!branchId && primaryRestaurant) {
-      const activeBranch = await this.prisma.branch.findFirst({
-        where: { restaurantId: primaryRestaurant.id, status: 'ACTIVE' },
-      });
-      if (activeBranch) branchId = activeBranch.id;
-    }
+    const restaurant = user.restaurantId
+      ? await this.prisma.restaurant.findUnique({ where: { id: user.restaurantId } })
+      : null;
 
     return {
-      id: user.id,
+      id: user.userId,
       email: user.email,
       firstName: user.firstName,
       lastName: user.lastName,
-      phone: user.phone,
-      avatarUrl: user.avatarUrl,
-      roles,
-      permissions,
-      restaurant: primaryRestaurant,
-      restaurantId: primaryRestaurant?.id || null,
-      branchId,
+      phone: profile.phone,
+      avatarUrl: profile.avatarUrl,
+      roles: user.roles,
+      permissions: user.permissions,
+      restaurant,
+      restaurantId: user.restaurantId,
+      branchId: await this.defaultBranchId(user),
     };
   }
 
-  /**
-   * Update user profile details.
-   */
   async updateProfile(userId: string, dto: UpdateProfileDto) {
-    const user = await this.prisma.user.update({
-      where: { id: userId },
-      data: dto,
-    });
-
+    const user = await this.prisma.user.update({ where: { id: userId }, data: dto });
     return {
       id: user.id,
       email: user.email,
@@ -282,15 +179,5 @@ export class AuthService {
       phone: user.phone,
       avatarUrl: user.avatarUrl,
     };
-  }
-
-  /**
-   * Generate JWT token for authenticated user.
-   */
-  private generateToken(userId: string, email: string): string {
-    return this.jwtService.sign(
-      { sub: userId, email },
-      { expiresIn: '7d' },
-    );
   }
 }

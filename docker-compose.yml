@@ -1,51 +1,69 @@
-version: '3.9'
+# Runs the whole stack locally: Postgres, migrations + demo seed, API and web.
+#
+#   JWT_SECRET=$(openssl rand -hex 32) docker compose up --build
+#
+# Web: http://localhost:8080  ·  API docs: http://localhost:3000/api/docs
 
 services:
-  # ─── NestJS Backend API ──────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: restaurantos
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d restaurantos"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-off job: apply migrations, then (re)load the demo restaurant.
+  migrate:
+    build:
+      context: ./backend
+      target: builder
+    command: sh -c "npx prisma migrate deploy && npm run prisma:seed"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/restaurantos
+      DIRECT_URL: postgresql://postgres:postgres@db:5432/restaurantos
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
   backend:
     build:
       context: ./backend
-      dockerfile: Dockerfile
       target: production
-    container_name: restaurantos-backend
     restart: unless-stopped
     ports:
       - "3000:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
-      JWT_SECRET: ${JWT_SECRET:-super-secret-restaurant-os-key-2026}
-      DATABASE_URL: ${DATABASE_URL}
-      DIRECT_URL: ${DIRECT_URL}
-      SUPABASE_URL: ${SUPABASE_URL}
-      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
-      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
-      SUPABASE_STORAGE_BUCKET: ${SUPABASE_STORAGE_BUCKET:-product-images}
-    networks:
-      - restaurantos-network
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/v1/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 20s
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random characters (openssl rand -hex 32)}
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/restaurantos
+      DIRECT_URL: postgresql://postgres:postgres@db:5432/restaurantos
+      CORS_ORIGINS: http://localhost:8080
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
-  # ─── React Frontend (Nginx) ──────────────────────────────────────────────────
   frontend:
     build:
       context: ./frontend
-      dockerfile: Dockerfile
       target: production
-    container_name: restaurantos-frontend
+      args:
+        VITE_API_URL: http://localhost:3000
     restart: unless-stopped
     ports:
-      - "80:80"
+      - "8080:80"
     depends_on:
       backend:
         condition: service_healthy
-    networks:
-      - restaurantos-network
 
-networks:
-  restaurantos-network:
-    driver: bridge
+volumes:
+  db-data:

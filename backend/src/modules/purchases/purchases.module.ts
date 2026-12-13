@@ -1,37 +1,72 @@
-import { Injectable, NotFoundException, BadRequestException, Module } from '@nestjs/common';
-import { Controller, Get, Post, Patch, Param, Body, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  Module,
+  Controller,
+  Get,
+  Post,
+  Param,
+  Body,
+} from '@nestjs/common';
+import { ApiTags, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import {
+  ArrayMinSize,
+  IsEmail,
+  IsNumber,
+  IsOptional,
+  IsPositive,
+  IsString,
+  IsUUID,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
 import { PrismaService } from '../../prisma/prisma.service';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
+import { TenantScope } from '../../common/decorators/tenant-scope.decorator';
+import { roundMoney } from '../orders/orders.service';
+
+export class CreateSupplierDto {
+  @ApiProperty() @IsString() @MaxLength(120) name: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(40) taxId?: string;
+  @ApiPropertyOptional() @IsOptional() @IsEmail() email?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(40) phone?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(200) address?: string;
+}
+
+export class PurchaseItemInputDto {
+  @ApiProperty() @IsUUID() productId: string;
+  @ApiProperty() @IsNumber() @IsPositive() quantity: number;
+  @ApiProperty() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) unitCost: number;
+}
+
+export class CreatePurchaseDto {
+  @ApiProperty() @IsUUID() supplierId: string;
+
+  @ApiProperty({ type: [PurchaseItemInputDto] })
+  @ValidateNested({ each: true })
+  @Type(() => PurchaseItemInputDto)
+  @ArrayMinSize(1)
+  items: PurchaseItemInputDto[];
+}
 
 @Injectable()
 export class PurchasesService {
   constructor(private prisma: PrismaService) {}
 
-  // Suppliers
   async findSuppliers(restaurantId: string) {
-    const data = await this.prisma.supplier.findMany({
-      where: { restaurantId, deletedAt: null },
-    });
+    const data = await this.prisma.supplier.findMany({ where: { restaurantId, deletedAt: null } });
     return { data };
   }
 
-  async createSupplier(restaurantId: string, data: any) {
-    const supplier = await this.prisma.supplier.create({
-      data: {
-        restaurantId,
-        name: data.name,
-        taxId: data.taxId,
-        email: data.email,
-        phone: data.phone,
-        address: data.address,
-      },
-    });
-    return supplier;
+  async createSupplier(restaurantId: string, data: CreateSupplierDto) {
+    return this.prisma.supplier.create({ data: { ...data, restaurantId } });
   }
 
-  // Purchases
   async findPurchases(branchId: string) {
     const data = await this.prisma.purchase.findMany({
       where: { branchId },
@@ -41,81 +76,67 @@ export class PurchasesService {
     return { data };
   }
 
-  async createPurchase(branchId: string, userId: string, data: { supplierId: string; items: Array<{ productId: string; quantity: number; unitCost: number }> }) {
-    const branch = await this.prisma.branch.findUnique({ where: { id: branchId } });
-    if (!branch) throw new NotFoundException('Branch not found');
+  async createPurchase(branchId: string, userId: string, data: CreatePurchaseDto) {
+    const branch = await this.prisma.branch.findUniqueOrThrow({ where: { id: branchId } });
 
-    let subtotal = 0;
-    const purchaseItems = data.items.map((item) => {
-      const itemSubtotal = item.quantity * item.unitCost;
-      subtotal += itemSubtotal;
-      return {
-        productId: item.productId,
-        quantity: item.quantity,
-        unitCost: item.unitCost,
-        subtotal: itemSubtotal,
-      };
+    // Supplier and products must be this restaurant's own.
+    const supplier = await this.prisma.supplier.findFirst({
+      where: { id: data.supplierId, restaurantId: branch.restaurantId, deletedAt: null },
     });
+    if (!supplier) throw new NotFoundException('Supplier not found');
 
-    const purchase = await this.prisma.purchase.create({
+    const productIds = [...new Set(data.items.map((i) => i.productId))];
+    const found = await this.prisma.product.count({
+      where: { id: { in: productIds }, restaurantId: branch.restaurantId, deletedAt: null },
+    });
+    if (found !== productIds.length) throw new NotFoundException('Product not found');
+
+    const items = data.items.map((item) => ({
+      productId: item.productId,
+      quantity: item.quantity,
+      unitCost: item.unitCost,
+      subtotal: roundMoney(item.quantity * item.unitCost),
+    }));
+    const subtotal = roundMoney(items.reduce((sum, i) => sum + i.subtotal, 0));
+
+    return this.prisma.purchase.create({
       data: {
         restaurantId: branch.restaurantId,
         branchId,
-        supplierId: data.supplierId,
+        supplierId: supplier.id,
         createdBy: userId,
         status: 'DRAFT',
         subtotal,
         total: subtotal,
-        items: {
-          create: purchaseItems,
-        },
+        items: { create: items },
       },
       include: { items: true, supplier: true },
     });
-
-    return purchase;
   }
 
+  /**
+   * Marks a purchase as received and adds its items to stock, all or nothing.
+   * The status flip is conditional (`status != RECEIVED`), so pressing
+   * "receive" twice at once adds the stock only once.
+   */
   async receivePurchase(id: string, userId: string) {
-    const purchase = await this.prisma.purchase.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-
-    if (!purchase) throw new NotFoundException('Purchase order not found');
-    if (purchase.status === 'RECEIVED') throw new BadRequestException('Purchase already received');
-
     return this.prisma.$transaction(async (tx) => {
-      // Mark as received
-      const updated = await tx.purchase.update({
-        where: { id },
+      const { count } = await tx.purchase.updateMany({
+        where: { id, status: { notIn: ['RECEIVED', 'CANCELLED'] } },
         data: { status: 'RECEIVED', receivedAt: new Date() },
       });
+      if (count === 0) throw new ConflictException('Purchase already received or cancelled');
 
-      // Stock IN movements
+      const purchase = await tx.purchase.findUniqueOrThrow({ where: { id }, include: { items: true } });
       for (const item of purchase.items) {
-        let inv = await tx.inventory.findUnique({
+        const inventory = await tx.inventory.upsert({
           where: { branchId_productId: { branchId: purchase.branchId, productId: item.productId } },
+          create: { branchId: purchase.branchId, productId: item.productId, quantity: item.quantity },
+          update: { quantity: { increment: item.quantity } },
         });
-
-        if (!inv) {
-          inv = await tx.inventory.create({
-            data: {
-              branchId: purchase.branchId,
-              productId: item.productId,
-              quantity: 0,
-            },
-          });
-        }
-
-        await tx.inventory.update({
-          where: { id: inv.id },
-          data: { quantity: inv.quantity + item.quantity },
-        });
-
         await tx.inventoryMovement.create({
           data: {
-            inventoryId: inv.id,
+            inventoryId: inventory.id,
             type: 'IN',
             quantity: item.quantity,
             reason: `Purchase Order #${purchase.id.slice(0, 8)}`,
@@ -125,41 +146,49 @@ export class PurchasesService {
           },
         });
       }
-
-      return updated;
+      return purchase;
     });
   }
 }
 
 @ApiTags('Suppliers & Purchases')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@TenantProtected()
 @Controller()
 export class PurchasesController {
   constructor(private purchasesService: PurchasesService) {}
 
+  @RequirePermissions('suppliers.read')
   @Get('restaurants/:restaurantId/suppliers')
   async getSuppliers(@Param('restaurantId') restaurantId: string) {
     return this.purchasesService.findSuppliers(restaurantId);
   }
 
+  @RequirePermissions('suppliers.create')
   @Post('restaurants/:restaurantId/suppliers')
-  async createSupplier(@Param('restaurantId') restaurantId: string, @Body() body: any) {
+  async createSupplier(@Param('restaurantId') restaurantId: string, @Body() body: CreateSupplierDto) {
     const data = await this.purchasesService.createSupplier(restaurantId, body);
     return { data };
   }
 
+  @RequirePermissions('purchases.read')
   @Get('branches/:branchId/purchases')
   async getPurchases(@Param('branchId') branchId: string) {
     return this.purchasesService.findPurchases(branchId);
   }
 
+  @RequirePermissions('purchases.create')
   @Post('branches/:branchId/purchases')
-  async createPurchase(@Param('branchId') branchId: string, @CurrentUser('userId') userId: string, @Body() body: any) {
+  async createPurchase(
+    @Param('branchId') branchId: string,
+    @CurrentUser('userId') userId: string,
+    @Body() body: CreatePurchaseDto,
+  ) {
     const data = await this.purchasesService.createPurchase(branchId, userId, body);
     return { data };
   }
 
+  @RequirePermissions('purchases.receive')
+  @TenantScope('purchase')
   @Post('purchases/:id/receive')
   async receivePurchase(@Param('id') id: string, @CurrentUser('userId') userId: string) {
     const data = await this.purchasesService.receivePurchase(id, userId);

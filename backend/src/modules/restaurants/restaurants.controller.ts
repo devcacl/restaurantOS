@@ -1,64 +1,52 @@
-import {
-  Controller,
-  Get,
-  Post,
-  Patch,
-  Delete,
-  Param,
-  Body,
-  Query,
-  UseGuards,
-} from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { Controller, Get, Patch, Param, Body } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsEmail, IsOptional, IsString, MaxLength } from 'class-validator';
 import { RestaurantsService } from './restaurants.service';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
+import { TenantScope } from '../../common/decorators/tenant-scope.decorator';
 
+/** Editable restaurant fields; status and deletedAt are not client-writable. */
+export class UpdateRestaurantDto {
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) name?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(500) description?: string;
+  @ApiPropertyOptional() @IsOptional() @IsEmail() email?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(40) phone?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(300) logoUrl?: string;
+}
+
+/**
+ * New restaurants are created by POST /auth/register (one tenant per
+ * sign-up). Deleting a tenant is an operator task, not an API call.
+ */
 @ApiTags('Restaurants')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@TenantProtected()
 @Controller('restaurants')
 export class RestaurantsController {
   constructor(private restaurantsService: RestaurantsService) {}
 
-  @ApiOperation({ summary: 'Get user accessible restaurants' })
+  @ApiOperation({ summary: "List the caller's restaurants" })
   @Get()
-  async findAll(
-    @CurrentUser('userId') userId: string,
-    @Query('page') page?: string,
-    @Query('limit') limit?: string,
-  ) {
-    return this.restaurantsService.findAll(userId, Number(page) || 1, Number(limit) || 20);
+  async findAll(@CurrentUser('userId') userId: string) {
+    return this.restaurantsService.findAll(userId);
   }
 
-  @ApiOperation({ summary: 'Get restaurant details' })
+  @ApiOperation({ summary: 'Get restaurant details with branches and categories' })
+  @RequirePermissions('restaurants.read')
+  @TenantScope('restaurant')
   @Get(':id')
   async findOne(@Param('id') id: string) {
     const data = await this.restaurantsService.findOne(id);
     return { data };
   }
 
-  @ApiOperation({ summary: 'Create a new restaurant' })
-  @Post()
-  async create(
-    @CurrentUser('userId') userId: string,
-    @Body() body: { name: string; description?: string; email?: string; phone?: string },
-  ) {
-    const data = await this.restaurantsService.create(userId, body);
-    return { data };
-  }
-
   @ApiOperation({ summary: 'Update restaurant details' })
+  @RequirePermissions('restaurants.update')
+  @TenantScope('restaurant')
   @Patch(':id')
-  async update(@Param('id') id: string, @Body() body: any) {
+  async update(@Param('id') id: string, @Body() body: UpdateRestaurantDto) {
     const data = await this.restaurantsService.update(id, body);
-    return { data };
-  }
-
-  @ApiOperation({ summary: 'Soft delete restaurant' })
-  @Delete(':id')
-  async remove(@Param('id') id: string) {
-    const data = await this.restaurantsService.remove(id);
     return { data };
   }
 }

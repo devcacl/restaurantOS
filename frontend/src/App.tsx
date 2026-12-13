@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { canSee, firstTabFor } from './lib/access';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginModal } from './components/LoginModal';
 import { Header } from './components/Header';
@@ -16,6 +17,11 @@ import { Loader2 } from 'lucide-react';
 const AppContent: React.FC = () => {
   const { user, isLoading } = useAuth();
   const [activeTab, setActiveTab] = useState('pos');
+
+  // Open the first screen this role can use (a cook lands on the kitchen).
+  useEffect(() => {
+    if (user && !canSee(activeTab, user.role)) setActiveTab(firstTabFor(user.role));
+  }, [user?.role]);
 
   if (isLoading) {
     return (

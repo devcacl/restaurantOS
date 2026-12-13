@@ -5,13 +5,13 @@ import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
 import { SupabaseService } from '../../common/supabase/supabase.service';
+import { getJwtSecret } from '../../common/config/jwt-secret';
 
 @Module({
   imports: [
     PassportModule.register({ defaultStrategy: 'jwt' }),
-    JwtModule.register({
-      secret: process.env.JWT_SECRET || 'super-secret-restaurant-os-key-2026',
-      signOptions: { expiresIn: '7d' },
+    JwtModule.registerAsync({
+      useFactory: () => ({ secret: getJwtSecret(), signOptions: { expiresIn: '7d' } }),
     }),
   ],
   controllers: [AuthController],

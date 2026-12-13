@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Search, Plus, Minus, Trash2, ShoppingBag, Utensils, CheckCircle2, Clock, Loader2, PlusCircle, AlertCircle } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { TableBill } from '../components/TableBill';
+import { useBranchEvents } from '../hooks/useBranchEvents';
 
 interface Product {
   id: string;
@@ -46,6 +48,7 @@ export const POSView: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [orderSent, setOrderSent] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [billKey, setBillKey] = useState(0);
 
   // Tables creation modal state
   const [showAddTable, setShowAddTable] = useState(false);
@@ -98,11 +101,8 @@ export const POSView: React.FC = () => {
       const res = await apiFetch<{ data: DiningTable[] }>(`/branches/${branchId}/tables`);
       const tblList = res.data || [];
       setTables(tblList);
-      if (tblList.length > 0) {
-        setSelectedTable(tblList[0]);
-      } else {
-        setSelectedTable(null);
-      }
+      // Keep the table the waiter was working on selected after a refresh.
+      setSelectedTable((prev) => tblList.find((t) => t.id === prev?.id) ?? tblList[0] ?? null);
     } catch (err) {
       console.error('Error fetching tables:', err);
     }
@@ -124,6 +124,14 @@ export const POSView: React.FC = () => {
   useEffect(() => {
     loadInitialContext();
   }, [user?.restaurantId, user?.branchId]);
+
+  // Kitchen updates and payments from other devices refresh the floor plan.
+  useBranchEvents(selectedBranchId, {
+    onOrder: () => {
+      loadTables(selectedBranchId);
+      setBillKey((k) => k + 1);
+    },
+  });
 
   const handleBranchChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
     const bId = e.target.value;
@@ -213,7 +221,6 @@ export const POSView: React.FC = () => {
     setIsSubmitting(true);
     setErrorMsg('');
     try {
-      // 1. Send order to backend
       const orderPayload = {
         tableId: selectedTable.id,
         notes: orderNotes,
@@ -229,12 +236,8 @@ export const POSView: React.FC = () => {
         body: JSON.stringify(orderPayload),
       });
 
-      // 2. Mark table as OCCUPIED
-      await apiFetch(`/tables/${selectedTable.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: 'OCCUPIED' }),
-      });
-
+      // The API marks the table as occupied in the same transaction.
+      setBillKey((k) => k + 1);
       setOrderSent(true);
       setCart([]);
       setOrderNotes('');
@@ -253,7 +256,7 @@ export const POSView: React.FC = () => {
   };
 
   const handleLiberateTable = async (tableId: string) => {
-    if (!window.confirm('¿Liberar mesa y limpiarla?')) return;
+    if (!window.confirm('¿Marcar la mesa como libre? Solo funciona si no tiene cuenta abierta.')) return;
     try {
       await apiFetch(`/tables/${tableId}`, {
         method: 'PATCH',
@@ -497,6 +500,14 @@ export const POSView: React.FC = () => {
 
         {/* Action Button & Total */}
         <div className="pt-4 border-t border-slate-850 space-y-3 bg-slate-950/20">
+          {selectedTable && selectedBranchId && (
+            <TableBill
+              branchId={selectedBranchId}
+              tableId={selectedTable.id}
+              refreshKey={billKey}
+              onPaid={() => loadTables(selectedBranchId)}
+            />
+          )}
           <div className="space-y-1.5">
             <label className="text-[9px] font-bold text-slate-400 uppercase">Instrucciones de Cocina</label>
             <input
@@ -509,7 +520,7 @@ export const POSView: React.FC = () => {
           </div>
 
           <div className="flex items-center justify-between py-1">
-            <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Total a pagar:</span>
+            <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Total pedido nuevo:</span>
             <span className="text-lg font-extrabold text-orange-400">${total.toLocaleString('es-CO')}</span>
           </div>
 

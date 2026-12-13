@@ -10,6 +10,7 @@ import {
   Layers,
   Users,
 } from 'lucide-react';
+import { canSee } from '../lib/access';
 import { useAuth } from '../context/AuthContext';
 
 interface SidebarProps {
@@ -28,12 +29,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
     { id: 'purchases', label: 'Compras & Proveedores', icon: Truck },
     { id: 'dashboard', label: 'Dashboard & KPI', icon: BarChart3 },
     { id: 'audit', label: 'Auditoría & Logs', icon: ShieldCheck },
-  ];
-
-  // Conditionally show staff management tab for OWNER or ADMIN roles
-  if (user?.role === 'OWNER' || user?.role === 'ADMIN') {
-    navItems.push({ id: 'staff', label: 'Gestión de Personal', icon: Users });
-  }
+    { id: 'staff', label: 'Gestión de Personal', icon: Users },
+  ].filter((item) => canSee(item.id, user?.role));
 
   return (
     <aside className="w-64 border-r border-slate-800/80 bg-slate-950 p-4 flex flex-col justify-between shrink-0">
