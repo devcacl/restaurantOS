@@ -226,6 +226,12 @@ describe('RestaurantOS API (e2e)', () => {
       ).quantity;
 
     it('a sale takes stock out and a cancel before cooking puts it back', async () => {
+      // Earlier tests (and earlier runs against the same database) sell this
+      // product, so start from a known level instead of whatever is left.
+      await prisma.inventory.update({
+        where: { branchId_productId: { branchId: waiter.user.branchId, productId } },
+        data: { quantity: 20 },
+      });
       const before = await stockOf();
       const res = await http
         .post(`/api/v1/branches/${waiter.user.branchId}/orders`)
