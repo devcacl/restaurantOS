@@ -1,46 +1,45 @@
-# ── Stage 1: Builder ─────────────────────────────────────────────────────────
-FROM node:20-alpine AS builder
+# ── Stage 1: builder ─────────────────────────────────────────────────────────
+# Has the dev dependencies (Prisma CLI, TypeScript). docker-compose also uses
+# this stage to run migrations and the demo seed.
+FROM node:22-alpine AS builder
+
+# Prisma reads `openssl version` to pick its query engine; the Alpine image has
+# the OpenSSL 3 libraries but not the binary, so Prisma would guess wrong.
+RUN apk add --no-cache openssl
 
 WORKDIR /app
 
-# Copy manifests first for layer-caching
+# Manifests first so the dependency layer is cached between code changes.
 COPY package*.json ./
 COPY prisma ./prisma/
+RUN npm ci --ignore-scripts && npx prisma generate
 
-RUN npm ci --ignore-scripts
-
-# Generate Prisma client
-RUN npx prisma generate
-
-# Copy source and build
 COPY . .
 RUN npm run build
 
-# ── Stage 2: Production ───────────────────────────────────────────────────────
-FROM node:20-alpine AS production
+# ── Stage 2: production dependencies only ────────────────────────────────────
+FROM builder AS prod-deps
+# Drop dev dependencies but keep the generated client in node_modules/.prisma.
+RUN npm prune --omit=dev --ignore-scripts
+
+# ── Stage 3: runtime ─────────────────────────────────────────────────────────
+FROM node:22-alpine AS production
+
+RUN apk add --no-cache openssl
 
 WORKDIR /app
-
 ENV NODE_ENV=production
 
-COPY package*.json ./
-COPY prisma ./prisma/
+COPY --chown=node:node package.json ./
+COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
 
-RUN npm ci --only=production --ignore-scripts && \
-    npx prisma generate && \
-    npm cache clean --force
-
-# Copy compiled output from builder
-COPY --from=builder /app/dist ./dist
-
-# Non-root user for security
-RUN addgroup -g 1001 -S nodejs && \
-    adduser -S nestjs -u 1001 -G nodejs
-USER nestjs
+# The official image already has an unprivileged "node" user.
+USER node
 
 EXPOSE 3000
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
   CMD wget -qO- http://localhost:3000/api/v1/health || exit 1
 
 CMD ["node", "dist/main"]
