@@ -64,6 +64,7 @@ export interface Order {
   createdAt: string;
   table?: DiningTable;
   items: OrderItem[];
+  payments?: Array<{ id: string; amount: number; method: string }>;
 }
 
 export interface InventoryItem {
@@ -86,4 +87,5 @@ export interface DashboardMetrics {
   lowStockProducts: number;
   totalProducts: number;
   timeline: Array<{ date: string; revenue: number }>;
+  topProducts: Array<{ productId: string; name: string; quantity: number; revenue: number }>;
 }

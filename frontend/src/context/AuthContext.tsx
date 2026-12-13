@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { supabase } from '../api/supabase';
+import { API_BASE, SESSION_KEY } from '../api/client';
 
 interface User {
   id: string;
@@ -21,17 +21,13 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | null>(null);
 
-const API_BASE = import.meta.env.VITE_API_URL
-  ? `${import.meta.env.VITE_API_URL}/api/v1`
-  : 'http://localhost:3000/api/v1';
-
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
     // Restore session from localStorage on app boot and verify with backend
-    const stored = localStorage.getItem('restaurantos_user');
+    const stored = localStorage.getItem(SESSION_KEY);
     if (stored) {
       try {
         const parsed = JSON.parse(stored);
@@ -58,33 +54,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                 branchId: meData.branchId || parsed.branchId,
                 role: Array.isArray(meData.roles) ? meData.roles[0] : parsed.role,
               };
-              localStorage.setItem('restaurantos_user', JSON.stringify(updatedUser));
+              localStorage.setItem(SESSION_KEY, JSON.stringify(updatedUser));
               setUser(updatedUser);
             })
             .catch(() => {
-              localStorage.removeItem('restaurantos_user');
+              localStorage.removeItem(SESSION_KEY);
               setUser(null);
             })
             .finally(() => setIsLoading(false));
           return;
         }
       } catch {
-        localStorage.removeItem('restaurantos_user');
+        localStorage.removeItem(SESSION_KEY);
       }
     }
     setIsLoading(false);
   }, []);
 
   const login = async (email: string, password: string) => {
-    // Attempt Supabase client Auth if available
-    try {
-      if (supabase && supabase.auth) {
-        await supabase.auth.signInWithPassword({ email, password }).catch(() => {
-          // Ignore client side Supabase error if backend handles fallback
-        });
-      }
-    } catch {}
-
+    // The API verifies the password (Supabase Auth first, then the local hash),
+    // so the browser sends it to one place only.
     const res = await fetch(`${API_BASE}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -104,23 +93,18 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       email: apiUser.email || email,
       firstName: apiUser.firstName || 'User',
       lastName: apiUser.lastName || '',
-      role: Array.isArray(apiUser.roles) ? apiUser.roles[0] : (apiUser.role || 'OWNER'),
+      role: Array.isArray(apiUser.roles) ? apiUser.roles[0] : apiUser.role,
       restaurantId: apiUser.restaurantId || '',
       branchId: apiUser.branchId,
       accessToken: payload.accessToken || data.accessToken,
     };
 
-    localStorage.setItem('restaurantos_user', JSON.stringify(userData));
+    localStorage.setItem(SESSION_KEY, JSON.stringify(userData));
     setUser(userData);
   };
 
-  const logout = async () => {
-    try {
-      if (supabase && supabase.auth) {
-        await supabase.auth.signOut();
-      }
-    } catch {}
-    localStorage.removeItem('restaurantos_user');
+  const logout = () => {
+    localStorage.removeItem(SESSION_KEY);
     setUser(null);
   };
 
