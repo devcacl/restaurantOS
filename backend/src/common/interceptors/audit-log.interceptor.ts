@@ -8,6 +8,19 @@ import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { PrismaService } from '../../prisma/prisma.service';
 
+const SECRET_KEYS = /pass(word)?|token|secret|authorization/i;
+
+/** Copies a request body without secrets, so audit rows never store passwords. */
+export function redactSecrets(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, SECRET_KEYS.test(k) ? '[REDACTED]' : redactSecrets(v)]),
+    );
+  }
+  return value;
+}
+
 @Injectable()
 export class AuditLogInterceptor implements NestInterceptor {
   constructor(private prisma: PrismaService) {}
@@ -25,6 +38,9 @@ export class AuditLogInterceptor implements NestInterceptor {
     const path = req.path || '';
 
     // Infer entity from path
+    // Login and register carry credentials and are not tenant changes.
+    if (path.includes('/auth/')) return next.handle();
+
     let entity = 'UNKNOWN';
     if (path.includes('orders')) entity = 'ORDER';
     else if (path.includes('products')) entity = 'PRODUCT';
@@ -42,7 +58,7 @@ export class AuditLogInterceptor implements NestInterceptor {
               action: method === 'POST' ? 'CREATE' : method === 'DELETE' ? 'DELETE' : 'UPDATE',
               entity,
               entityId: response?.data?.id || null,
-              newValues: JSON.stringify(req.body || {}),
+              newValues: JSON.stringify(redactSecrets(req.body || {})),
               ipAddress: req.ip || req.connection?.remoteAddress,
               userAgent: req.headers?.['user-agent'] || '',
             },

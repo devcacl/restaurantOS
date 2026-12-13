@@ -2,6 +2,7 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { AppModule } from './app.module';
+import { allowedOrigins } from './common/config/cors';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -9,12 +10,13 @@ async function bootstrap() {
   // Global prefix
   app.setGlobalPrefix('api/v1');
 
-  // CORS
+  // CORS: only the frontends listed in CORS_ORIGINS may call the API from a
+  // browser. `origin: true` used to reflect any site, including with credentials.
   app.enableCors({
-    origin: true,
+    origin: allowedOrigins(),
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
-    credentials: true,
   });
+  app.enableShutdownHooks();
 
   // Validation Pipe
   app.useGlobalPipes(
