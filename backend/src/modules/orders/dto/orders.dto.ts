@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsIn,
@@ -73,9 +73,11 @@ export class UpdateOrderStatusDto {
 }
 
 export class ListOrdersQueryDto {
+  /** One status or a comma-separated list, e.g. `?status=PENDING,CONFIRMED`. */
   @IsOptional()
-  @IsIn(ORDER_STATUSES)
-  status?: OrderStatus;
+  @Transform(({ value }) => (typeof value === 'string' ? value.split(',').filter(Boolean) : value))
+  @IsIn(ORDER_STATUSES, { each: true })
+  status?: OrderStatus[];
 
   @IsOptional()
   @Type(() => Number)

@@ -47,3 +47,14 @@ export async function loadUserContext(
     ],
   };
 }
+
+/**
+ * The only user fields an API response may embed (e.g. an order's waiter).
+ * Including the whole user row would leak the password hash.
+ */
+export const PUBLIC_USER_SELECT = {
+  id: true,
+  firstName: true,
+  lastName: true,
+  email: true,
+} as const;

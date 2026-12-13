@@ -123,6 +123,16 @@ describe('RestaurantOS API (e2e)', () => {
   });
 
   describe('roles', () => {
+    it('the owner sees real sales figures', async () => {
+      const res = await http
+        .get(`/api/v1/restaurants/${owner.user.restaurantId}/dashboard`)
+        .set(auth(owner.accessToken))
+        .expect(200);
+      expect(res.body.data.completedOrders).toBeGreaterThan(0);
+      expect(res.body.data.timeline.length).toBeGreaterThan(0);
+      expect(res.body.data.topProducts.length).toBeGreaterThan(0);
+    });
+
     it('a cook cannot see sales', async () => {
       await http.get(`/api/v1/restaurants/${owner.user.restaurantId}/dashboard`).set(auth(cook.accessToken)).expect(403);
     });
@@ -162,6 +172,16 @@ describe('RestaurantOS API (e2e)', () => {
       await http.patch(`/api/v1/orders/${orderId}/status`).set(t).send({ status: 'READY' }).expect(422);
       await http.patch(`/api/v1/orders/${orderId}/status`).set(t).send({ status: 'CONFIRMED' }).expect(200);
       await http.patch(`/api/v1/orders/${orderId}/status`).set(t).send({ status: 'CANCELLED' }).expect(403);
+    });
+
+    it('lists open orders for the kitchen without leaking user secrets', async () => {
+      const res = await http
+        .get(`/api/v1/branches/${cook.user.branchId}/orders?status=PENDING,CONFIRMED,PREPARING`)
+        .set(auth(cook.accessToken))
+        .expect(200);
+      expect(res.body.data.some((o: any) => o.id === orderId)).toBe(true);
+      expect(res.body.data.every((o: any) => ['PENDING', 'CONFIRMED', 'PREPARING'].includes(o.status))).toBe(true);
+      expect(JSON.stringify(res.body)).not.toMatch(/password|authUserRef/);
     });
 
     it('a cook cannot take the payment', async () => {

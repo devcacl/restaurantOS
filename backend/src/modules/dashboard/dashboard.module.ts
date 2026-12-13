@@ -19,7 +19,7 @@ export class DashboardService {
     const branchFilter = branchId ? Prisma.sql`AND "branchId" = ${branchId}` : Prisma.empty;
     const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
-    const [byStatus, completed, activeTables, lowStock, totalProducts, timeline] = await Promise.all([
+    const [byStatus, completed, activeTables, lowStock, totalProducts, timeline, topProducts] = await Promise.all([
       this.prisma.order.groupBy({ by: ['status'], where: orderWhere, _count: { _all: true } }),
       this.prisma.order.aggregate({
         where: { ...orderWhere, status: 'COMPLETED' },
@@ -43,6 +43,14 @@ export class DashboardService {
         WHERE "restaurantId" = ${restaurantId} ${branchFilter}
           AND status = 'COMPLETED' AND "createdAt" >= ${since}
         GROUP BY 1 ORDER BY 1`,
+      this.prisma.$queryRaw<Array<{ productId: string; name: string; quantity: number; revenue: number }>>`
+        SELECT oi."productId", MAX(oi."productName") AS name,
+               SUM(oi.quantity)::int AS quantity, SUM(oi.subtotal)::float AS revenue
+        FROM "order_items" oi
+        JOIN "orders" o ON o.id = oi."orderId"
+        WHERE o."restaurantId" = ${restaurantId} ${branchId ? Prisma.sql`AND o."branchId" = ${branchId}` : Prisma.empty}
+          AND o.status = 'COMPLETED' AND o."createdAt" >= ${since}
+        GROUP BY oi."productId" ORDER BY revenue DESC LIMIT 5`,
     ]);
 
     const count = (status: string) => byStatus.find((s) => s.status === status)?._count._all ?? 0;
@@ -59,6 +67,7 @@ export class DashboardService {
       lowStockProducts: Number(lowStock[0]?.count ?? 0),
       totalProducts,
       timeline,
+      topProducts,
     };
   }
 }

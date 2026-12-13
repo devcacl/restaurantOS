@@ -5,6 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
+import { PUBLIC_USER_SELECT } from '../auth/user-context';
 
 @Injectable()
 export class AuditService {
@@ -22,7 +23,7 @@ export class AuditService {
     const [items, total] = await Promise.all([
       this.prisma.auditLog.findMany({
         where,
-        include: { user: true },
+        include: { user: { select: PUBLIC_USER_SELECT } },
         skip,
         take: limit,
         orderBy: { createdAt: 'desc' },
