@@ -1,204 +1,161 @@
-# 🍽️ RestaurantOS — Sistema de Gestión Multi-Tenant
+# RestaurantOS
 
-[![NestJS](https://img.shields.io/badge/Backend-NestJS_10-E0234E?logo=nestjs)](https://nestjs.com/)
-[![React](https://img.shields.io/badge/Frontend-React_18-61DAFB?logo=react)](https://react.dev/)
-[![Supabase](https://img.shields.io/badge/Database_&_Auth-Supabase-3ECF8E?logo=supabase)](https://supabase.com/)
-[![Prisma](https://img.shields.io/badge/ORM-Prisma-2D3748?logo=prisma)](https://www.prisma.io/)
-[![TailwindCSS](https://img.shields.io/badge/Styling-Tailwind_CSS-38B2AC?logo=tailwindcss)](https://tailwindcss.com/)
+[![CI](https://github.com/devcacl/restaurantos/actions/workflows/ci.yml/badge.svg)](https://github.com/devcacl/restaurantos/actions/workflows/ci.yml)
 
-**RestaurantOS** es una plataforma integral multi-tenant de nivel empresarial para la gestión de restaurantes. Incluye Punto de Venta (POS), Pantalla de Cocina (KDS), Gestión de Menú y Productos, Control de Inventario, Administración de Personal, Analítica Financiera e Integración completa con **Supabase (Auth, Storage & PostgreSQL Cloud)**.
+A multi-tenant restaurant management system: point of sale with table billing,
+a live kitchen display, menu, inventory with stock that moves on every sale,
+purchasing, a sales dashboard and an audit log. Each restaurant only ever sees
+its own data, and each role only sees the screens it needs.
 
----
+**Live demo:** _coming soon_ (free hosting: the first request after 15 idle
+minutes takes about a minute while the server wakes up).
 
-## 📑 Tabla de Contenidos
-- [🌟 Características Clave](#-características-clave)
-- [🏗️ Arquitectura del Sistema](#️-arquitectura-del-sistema)
-- [👤 Credenciales de Demostración](#-credenciales-de-demostración)
-- [🛠️ Instalación y Configuración Paso a Paso](#️-instalación-y-configuración-paso-a-paso)
-- [⚙️ Variables de Entorno](#️-variables-de-entorno)
-- [🔌 Documentación del API (Swagger)](#-documentación-del-api-swagger)
-- [📁 Estructura del Proyecto](#-estructura-del-proyecto)
+| Role   | Email                     | Password    | Sees                  |
+| ------ | ------------------------- | ----------- | --------------------- |
+| Owner  | `admin@restaurantos.com`  | `admin123`  | everything            |
+| Waiter | `waiter@restaurantos.com` | `waiter123` | POS and table billing |
+| Cook   | `cook@restaurantos.com`   | `cook123`   | kitchen display       |
 
----
+The login screen has one-click buttons for each role. The demo data is
+rebuilt every night, so feel free to break things.
 
-## 🌟 Características Clave
+## Stack
 
-- 🔐 **Autenticación con Supabase Auth & JWT**:
-  - Sincronización híbrida de usuarios entre Supabase Auth y la base de datos PostgreSQL.
-  - Persistencia de sesión y renovación de perfil vía `/auth/me`.
-  - Roles granulares (`OWNER`, `WAITER`, `COOK`).
-
-- 🏬 **Arquitectura Multi-Tenant Restricta**:
-  - Aislamiento completo de datos por restaurante y sucursal.
-  - `TenantGuard` en NestJS para asegurar que ningún usuario pueda acceder a datos de otro tenant.
-
-- 🛒 **Punto de Venta (POS) Táctil e Intuitivo**:
-  - Búsqueda en tiempo real de platillos y bebidas.
-  - Carrito interactivo con cálculo automático de totales y modificación de cantidades.
-  - Envió inmediato de comandas a la cocina.
-
-- 👨‍🍳 **Kitchen Display System (KDS)**:
-  - Tablero en tiempo real para estaciones de cocina.
-  - Transición fluida de estados del pedido: `PENDING` ➔ `IN_PREPARATION` ➔ `READY` ➔ `DELIVERED`.
-
-- 🖼️ **Gestión del Menú & Supabase Storage**:
-  - Carga y alojamiento de imágenes de productos directamente en Buckets de Supabase Storage.
-  - Precios, disponibilidad, categorías y SKUs organizados.
-
-- 📦 **Control de Inventario y Alertas**:
-  - Seguimiento de existencias por sucursal.
-  - Alertas automáticas de bajo stock e inventario crítico.
-
-- 👥 **Gestión de Personal**:
-  - Administración de empleados por rol y sucursal con estatus de cuenta (`ACTIVE`).
-
----
-
-## 🏗️ Arquitectura del Sistema
+- **API:** NestJS 10, Prisma 5, PostgreSQL (Supabase), JWT auth, Socket.IO
+- **Web:** React 18, Vite, Tailwind CSS
+- **Infra:** Docker, GitHub Actions, Render (API + static site), Supabase (Postgres)
 
 ```mermaid
-graph TD
-    Client["Client (Frontend React 18 + Vite)"] -->|REST API (Axios/Fetch)| Backend["NestJS Backend API (Port 3000)"]
-    Client -->|Realtime Gateway| Socket["WebSocket Gateway (Socket.IO)"]
-    Client -->|Direct Auth / Storage| SupabaseSDK["Supabase JS SDK"]
-    
-    subgraph NestJS Core Architecture
-        Backend --> JwtGuard["JwtAuthGuard & RolesGuard"]
-        JwtGuard --> Controllers["Controllers & Services"]
-        Controllers --> Prisma["Prisma ORM"]
-        Controllers --> SupabaseService["Supabase Service (Admin SDK)"]
-    end
-
-    Prisma -->|PostgreSQL Protocol| SupabaseDB[("Supabase PostgreSQL DB")]
-    SupabaseService -->|Storage Bucket| SupabaseCloud["Supabase Storage & Auth"]
+graph LR
+  Web["React SPA<br/>(Render static site)"] -->|REST /api/v1| API["NestJS API<br/>(Render web service)"]
+  Web -->|Socket.IO /realtime| API
+  API -->|Prisma| DB[("PostgreSQL<br/>(Supabase)")]
+  GH["GitHub Actions"] -->|tests on every PR| API
+  GH -->|nightly demo reset| DB
 ```
 
----
+## What it does
 
-## 👤 Credenciales de Demostración
+- **POS:** pick a table, add dishes, send the order to the kitchen. Prices and
+  totals are always calculated on the server, never taken from the client.
+- **Table billing:** charge cash, card or transfer, partially or in full. A
+  table can't be freed while it still has an open bill.
+- **Kitchen display:** orders flow `PENDING → CONFIRMED → PREPARING → READY →
+  DELIVERED`, updated live over WebSockets with a polling fallback.
+- **Inventory:** every sale takes stock out, cancelling before cooking puts it
+  back, and receiving a purchase adds it. Low stock raises a live alert.
+- **Dashboard:** revenue, orders, average ticket and top sellers.
+- **Audit log:** who changed what, with secrets redacted.
 
-La pantalla de login incluye un **Quick Demo Login** para alternar con 1 clic entre cualquier rol:
+## Security: what was broken and how it was fixed
 
-| Rol | Email | Contraseña | Descripción / Permisos |
-|---|---|---|---|
-| 👑 **OWNER** | `admin@restaurantos.com` | `admin123` | Acceso completo (POS, Productos, Inventario, Equipo, Dashboard). |
-| 🍽️ **WAITER** | `waiter@restaurantos.com` | `waiter123` | Acceso al Punto de Venta (POS) y mapa de comandas. |
-| 👨‍🍳 **COOK** | `cook@restaurantos.com` | `cook123` | Acceso a la Pantalla de Cocina (KDS) y actualización de pedidos. |
+This project started as a prototype that looked finished but wasn't safe to
+put online. The main problems, and the fix for each:
 
----
+| Problem | Fix |
+| ------- | --- |
+| Login accepted **any password** for an existing email, and unknown emails were silently created as users. | Real bcrypt check, with the same timing for unknown emails; sign-up is its own endpoint. |
+| Any logged-in user could read or change **another restaurant's** orders, tables or payments by changing an id in the URL. | A guard chain on every route: `JwtAuthGuard → TenantGuard → PermissionsGuard`. Ids from another tenant return 404. A unit test walks every controller and fails if a route is missing a guard. |
+| Roles were defined but not enforced on most routes. | Permissions per role, synced to the database on start and checked per route. |
+| CORS was open to every origin, and the WebSocket let anyone join any branch's live feed. | CORS limited to configured origins; sockets need a valid JWT and can only join their own restaurant's branches. |
+| Order and audit responses included users' **password hashes**. | Responses select only public user fields; e2e tests check for leaks. |
+| Paying the same order twice at the same moment created two payments. | Row locking (`SELECT … FOR UPDATE`) inside the payment transaction; a test fires 5 payments at once and expects exactly 1. |
+| A weak default JWT secret in Docker Compose. | The API refuses to start in production with a secret under 32 characters, and Compose requires one. |
+| Supabase's public Data API could read every table. | Row Level Security enabled in a migration, so only the API (the table owner) has access. |
 
-## 🛠️ Instalación y Configuración Paso a Paso
+## Run it locally
 
-### 1. Clonar el Repositorio
+### Option A: Docker (everything in one command)
+
 ```bash
-git clone https://github.com/devcacl/restaurantOS.git
-cd restaurantOS
+JWT_SECRET=$(openssl rand -hex 32) docker compose up --build
 ```
 
-### 2. Instalar Dependencias
-```bash
-# Instalar dependencias del Backend
-npm --prefix backend install
+Web: http://localhost:8080 · API docs: http://localhost:3000/api/docs
 
-# Instalar dependencias del Frontend
-npm --prefix frontend install
-```
-
-### 3. Configurar Variables de Entorno
-Copia los archivos `.env.example` en sus respectivas carpetas:
+### Option B: Node 22 and a local Postgres
 
 ```bash
-# Backend
-cp backend/.env.example backend/.env
-
-# Frontend
-cp frontend/.env.example frontend/.env
-```
-
-### 4. Base de Datos y Semillas (Prisma & Supabase)
-```bash
-# Generar el cliente de Prisma
-npm run prisma:generate
-
-# Sincronizar el esquema con Supabase PostgreSQL
-npm run prisma:db:push
-
-# Ejecutar la semilla inicial de prueba ("El Perrazazo Grill & Bar")
+# API
+cd backend
+cp .env.example .env          # point DATABASE_URL and DIRECT_URL at your Postgres
+npm ci
+npx prisma migrate deploy
 npm run prisma:seed
+npm run start:dev             # http://localhost:3000
+
+# Web (another terminal)
+cd frontend
+npm ci
+npm run dev                   # http://localhost:5173, proxies the API
 ```
 
-### 5. Iniciar Servidores en Desarrollo
-Abre dos terminales o ejecuta:
+## Tests
 
 ```bash
-# Iniciar Backend NestJS (http://localhost:3000/api/v1)
-npm run dev:backend
-
-# Iniciar Frontend React + Vite (http://localhost:5173)
-npm run dev:frontend
+cd backend
+npm test            # 111 unit tests: guards, permissions, order rules, redaction
+npm run test:e2e    # 20 end-to-end tests against a real Postgres
 ```
 
----
+The e2e suite needs a database with migrations applied and the seed loaded.
+It covers authentication, tenant isolation, role permissions, server-side
+pricing, the full order → kitchen → payment flow, overpayment, concurrent
+payments, stock movements and socket authentication.
 
-## ⚙️ Variables de Entorno
+## CI/CD
 
-### Backend (`backend/.env`)
-```env
-PORT=3000
-JWT_SECRET=super-secret-restaurant-os-key-2026
+- **`ci.yml`** runs on every pull request and push to `main`: typecheck,
+  unit tests, migrations and seed on a Postgres service container, e2e tests,
+  production builds of both apps and both Docker images.
+- **Render** deploys `main` only after those checks pass (`render.yaml`).
+  Migrations run when the API starts; `prisma migrate deploy` does nothing when
+  there is nothing new.
+- **`reset-demo.yml`** rebuilds the demo restaurant every night. The seed only
+  touches the demo tenant, so other restaurants are never affected.
 
-# Supabase PostgreSQL Connection String
-DATABASE_URL="postgresql://postgres:tu_password@db.tu_ref.supabase.co:5432/postgres?sslmode=require"
-DIRECT_URL="postgresql://postgres:tu_password@db.tu_ref.supabase.co:5432/postgres?sslmode=require"
+## Deploy your own
 
-# Supabase API Credentials
-SUPABASE_URL="https://tu_ref.supabase.co"
-SUPABASE_ANON_KEY="tu_anon_key"
-SUPABASE_SERVICE_ROLE_KEY="tu_service_role_key"
-SUPABASE_STORAGE_BUCKET="product-images"
-```
+1. Create a free Supabase project and copy two connection strings from
+   *Connect*: the transaction pooler (port 6543, add `?pgbouncer=true`) as
+   `DATABASE_URL`, and the session pooler (port 5432) as `DIRECT_URL`.
+2. In Render, choose *New → Blueprint* and pick this repository. Fill in
+   `DATABASE_URL`, `DIRECT_URL`, `CORS_ORIGINS` (the static site's URL) and
+   `VITE_API_URL` (the API's URL). `JWT_SECRET` is generated for you.
+3. Add `DATABASE_URL` and `DIRECT_URL` as GitHub Actions secrets and run the
+   *Reset demo data* workflow once to load the demo restaurant.
 
-### Frontend (`frontend/.env`)
-```env
-VITE_API_URL=http://localhost:3000
-VITE_SUPABASE_URL=https://tu_ref.supabase.co
-VITE_SUPABASE_ANON_KEY=tu_anon_key
-```
+Product image upload uses Supabase Storage when `SUPABASE_URL` and
+`SUPABASE_SERVICE_ROLE_KEY` are set on the API; without them it stores a
+placeholder image.
 
----
-
-## 🔌 Documentación del API (Swagger)
-
-Una vez iniciado el servidor backend, puedes acceder a la documentación interactiva OpenAPI/Swagger en:
-👉 **[http://localhost:3000/api/docs](http://localhost:3000/api/docs)**
-
----
-
-## 📁 Estructura del Proyecto
+## Project structure
 
 ```
-restaurantOS/
-├── backend/                    # Servidor NestJS API
-│   ├── prisma/
-│   │   ├── schema.prisma       # Esquema PostgreSQL Prisma (23 entidades relacionales)
-│   │   └── seed.ts             # Semilla inicial con roles y restaurante demo
-│   ├── src/
-│   │   ├── common/             # Guards (JWT, Roles), Decoradores y cliente Supabase
-│   │   ├── modules/            # Módulos DDD (Auth, Users, Products, Orders, Tables, Inventory...)
-│   │   ├── main.ts             # Bootstrapping de NestJS
-│   │   └── app.module.ts       # Módulo raíz
-├── frontend/                   # Aplicación Web React 18 + Vite
-│   ├── src/
-│   │   ├── api/                # Cliente Fetch e integración Supabase SDK
-│   │   ├── components/         # LoginModal (Glassmorphism), Sidebar, Navbar
-│   │   ├── context/            # AuthContext (Estado global de sesión)
-│   │   └── views/              # POSView, ProductsView, InventoryView, TeamView
-├── README.md                   # Documentación principal
-└── docker-compose.yml          # Configuración opcional para Docker
+backend/
+  prisma/            schema, migrations, demo seed
+  src/common/        guards, permissions, config, audit interceptor
+  src/modules/       auth, orders, payments, tables, products, inventory,
+                     purchases, dashboard, audit, realtime, health, …
+  test/              e2e tests
+frontend/
+  src/views/         POS, kitchen, menu, inventory, purchases, dashboard, audit, team
+  src/components/    table bill, login, layout
+.github/workflows/   CI and nightly demo reset
+render.yaml          Render Blueprint
+docker-compose.yml   local full stack
 ```
 
----
+## Known limitations and next steps
 
-<p align="center">
-  Desarrollado con ❤️ usando <b>React 18</b>, <b>NestJS</b> y <b>Supabase</b>.
-</p>
+- **Money is stored as `Float`.** Fine for a demo, wrong for real accounting;
+  it should be `Decimal` (or integer cents) end to end.
+- **No refresh tokens.** Access tokens last 7 days and live in `localStorage`;
+  a real deployment should use short-lived tokens with refresh, ideally in an
+  httpOnly cookie.
+- **No linting in CI yet** (ESLint isn't set up).
+- **The frontend has no automated tests.** It's covered by type-checking, the
+  production build and the API e2e suite; Playwright tests for the POS flow
+  are next.
+- **One 700 kB JavaScript bundle;** screens should be code-split.
+- **Free hosting cold starts** of about a minute.
