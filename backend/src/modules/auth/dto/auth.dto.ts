@@ -1,4 +1,4 @@
-import { IsEmail, IsString, MinLength, IsOptional } from 'class-validator';
+import { IsEmail, IsString, MinLength, MaxLength, IsOptional } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class RegisterDto {
@@ -6,9 +6,10 @@ export class RegisterDto {
   @IsEmail()
   email: string;
 
-  @ApiProperty({ example: 'password123' })
+  @ApiProperty({ example: 'a-long-password' })
   @IsString()
-  @MinLength(6)
+  @MinLength(8)
+  @MaxLength(72) // bcrypt ignores bytes after 72
   password: string;
 
   @ApiProperty({ example: 'Carlos' })
@@ -23,6 +24,12 @@ export class RegisterDto {
   @IsOptional()
   @IsString()
   phone?: string;
+
+  @ApiPropertyOptional({ example: 'La Esquina Grill' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  restaurantName?: string;
 }
 
 export class LoginDto {

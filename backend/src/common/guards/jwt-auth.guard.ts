@@ -2,7 +2,15 @@ import { Injectable, ExecutionContext, UnauthorizedException } from '@nestjs/com
 import { AuthGuard } from '@nestjs/passport';
 import { SupabaseService } from '../supabase/supabase.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { loadUserContext } from '../../modules/auth/user-context';
 
+/**
+ * Accepts two kinds of bearer token:
+ *  1. Our own JWT, issued by /auth/login (checked by JwtStrategy).
+ *  2. A Supabase Auth access token, for users already linked to a row in
+ *     our `users` table. Unknown Supabase users are rejected: signing up
+ *     to Supabase must not give anyone access to a restaurant.
+ */
 @Injectable()
 export class JwtAuthGuard extends AuthGuard('jwt') {
   constructor(
@@ -14,137 +22,28 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     try {
-      const isValid = (await super.canActivate(context)) as boolean;
-      if (isValid) return true;
-    } catch (passportErr) {
+      return (await super.canActivate(context)) as boolean;
+    } catch (ownTokenError) {
       const request = context.switchToHttp().getRequest();
-      const authHeader = request.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.substring(7);
-        const supabaseUser = await this.supabaseService.verifySupabaseToken(token);
-        if (supabaseUser && supabaseUser.email) {
-          let user = await this.prisma.user.findFirst({
-            where: {
-              OR: [
-                { authUserRef: supabaseUser.id },
-                { email: supabaseUser.email.toLowerCase() },
-              ],
-            },
-            include: {
-              userRoles: {
-                include: {
-                  role: {
-                    include: {
-                      rolePermissions: {
-                        include: { permission: true },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          });
+      const header: string | undefined = request.headers.authorization;
+      if (!header?.startsWith('Bearer ')) throw ownTokenError;
 
-          if (!user) {
-            user = await this.prisma.user.create({
-              data: {
-                email: supabaseUser.email.toLowerCase(),
-                authUserRef: supabaseUser.id,
-                firstName: supabaseUser.user_metadata?.firstName || 'Owner',
-                lastName: supabaseUser.user_metadata?.lastName || 'User',
-                status: 'ACTIVE',
-              },
-              include: {
-                userRoles: {
-                  include: {
-                    role: {
-                      include: {
-                        rolePermissions: {
-                          include: { permission: true },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            });
-          }
+      const supabaseUser = await this.supabaseService.verifySupabaseToken(header.slice(7));
+      if (!supabaseUser) throw ownTokenError;
 
-          if (user && user.userRoles.length === 0) {
-            const ownerRole = await this.prisma.role.findUnique({ where: { name: 'OWNER' } });
-            const restaurant = await this.prisma.restaurant.findFirst({ where: { status: 'ACTIVE' } });
-            const branch = await this.prisma.branch.findFirst({ where: { restaurantId: restaurant?.id, status: 'ACTIVE' } });
-
-            if (ownerRole && restaurant) {
-              await this.prisma.userRole.create({
-                data: {
-                  userId: user.id,
-                  roleId: ownerRole.id,
-                  restaurantId: restaurant.id,
-                },
-              });
-              if (branch) {
-                await this.prisma.branchUser.create({
-                  data: {
-                    userId: user.id,
-                    branchId: branch.id,
-                  },
-                });
-              }
-              const refreshed = await this.prisma.user.findUnique({
-                where: { id: user.id },
-                include: {
-                  userRoles: {
-                    include: {
-                      role: {
-                        include: {
-                          rolePermissions: {
-                            include: { permission: true },
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              });
-              if (refreshed) user = refreshed;
-            }
-          }
-
-          if (user && user.status === 'ACTIVE') {
-            const roles = user.userRoles.map((ur) => ur.role.name);
-            const restaurantId = user.userRoles[0]?.restaurantId || null;
-            const permissions = Array.from(
-              new Set(
-                user.userRoles.flatMap((ur) =>
-                  ur.role.rolePermissions.map((rp) => rp.permission.name),
-                ),
-              ),
-            );
-
-            request.user = {
-              userId: user.id,
-              email: user.email,
-              firstName: user.firstName,
-              lastName: user.lastName,
-              restaurantId,
-              roles,
-              permissions,
-            };
-            return true;
-          }
-        }
+      const user = await loadUserContext(this.prisma, { authUserRef: supabaseUser.id });
+      if (!user) {
+        throw new UnauthorizedException('Authentication token missing or invalid');
       }
-      throw new UnauthorizedException('Authentication token missing or invalid');
+      request.user = user;
+      return true;
     }
-    return true;
   }
 
-  handleRequest(err: any, user: any, info: any) {
+  handleRequest(err: any, user: any) {
     if (err || !user) {
       throw err || new UnauthorizedException('Authentication token missing or invalid');
     }
     return user;
   }
 }
-

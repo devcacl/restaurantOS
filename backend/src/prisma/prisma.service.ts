@@ -1,5 +1,11 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
+import {
+  PERMISSIONS,
+  ROLES,
+  ROLE_DESCRIPTIONS,
+  ROLE_PERMISSIONS,
+} from '../common/rbac/role-permissions';
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
@@ -7,7 +13,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 
   async onModuleInit() {
     await this.$connect();
-    await this.ensureInitialSetup();
+    if (process.env.SKIP_RBAC_SYNC !== 'true') {
+      await this.syncRbac();
+    }
   }
 
   async onModuleDestroy() {
@@ -15,60 +23,34 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   }
 
   /**
-   * Auto-initialize system roles, default restaurant, and branch if database is fresh.
+   * Makes sure every role, permission and role-permission link from
+   * ROLE_PERMISSIONS exists. It only adds rows, so it is safe to run on
+   * every boot. It never creates restaurants, branches or users: tenants
+   * are created by /auth/register or by the seed script.
    */
-  async ensureInitialSetup() {
-    try {
-      // 1. Ensure basic roles exist
-      const defaultRoles = [
-        { name: 'OWNER', description: 'Restaurant Owner - Full Access' },
-        { name: 'ADMIN', description: 'Administrator - System Management' },
-        { name: 'MANAGER', description: 'Branch Manager - Operational Access' },
-        { name: 'WAITER', description: 'Waiter - POS & Table Orders' },
-        { name: 'COOK', description: 'Kitchen Staff - KDS Display' },
-        { name: 'INVENTORY_MANAGER', description: 'Inventory Manager' },
-      ];
+  async syncRbac() {
+    await this.role.createMany({
+      data: ROLES.map((name) => ({ name, description: ROLE_DESCRIPTIONS[name] })),
+      skipDuplicates: true,
+    });
+    await this.permission.createMany({
+      data: PERMISSIONS.map((name) => ({ name, description: `Permission for ${name}` })),
+      skipDuplicates: true,
+    });
 
-      for (const r of defaultRoles) {
-        await this.role.upsert({
-          where: { name: r.name },
-          update: {},
-          create: r,
-        });
-      }
+    const roles = await this.role.findMany({ where: { name: { in: [...ROLES] } } });
+    const permissions = await this.permission.findMany({
+      where: { name: { in: [...PERMISSIONS] } },
+    });
+    const permissionId = new Map(permissions.map((p) => [p.name, p.id]));
 
-      // 2. Ensure default Restaurant exists
-      let restaurant = await this.restaurant.findFirst({ where: { status: 'ACTIVE' } });
-      if (!restaurant) {
-        restaurant = await this.restaurant.create({
-          data: {
-            name: 'El Perrazazo Grill & Bar',
-            description: 'Restaurante Principal OS',
-            email: 'contacto@elperrazazo.com',
-            phone: '+573001234567',
-            status: 'ACTIVE',
-          },
-        });
-        this.logger.log(`Created default restaurant: ${restaurant.name}`);
-      }
-
-      // 3. Ensure default Branch exists
-      let branch = await this.branch.findFirst({ where: { restaurantId: restaurant.id, status: 'ACTIVE' } });
-      if (!branch) {
-        branch = await this.branch.create({
-          data: {
-            restaurantId: restaurant.id,
-            name: 'Sede Principal',
-            address: 'Calle 100 #15-20',
-            phone: '+573001234567',
-            status: 'ACTIVE',
-          },
-        });
-        this.logger.log(`Created default branch: ${branch.name}`);
-      }
-    } catch (err: any) {
-      this.logger.warn(`Initial setup check failed: ${err.message}`);
-    }
+    const links = roles.flatMap((role) =>
+      (ROLE_PERMISSIONS[role.name as keyof typeof ROLE_PERMISSIONS] ?? []).map((name) => ({
+        roleId: role.id,
+        permissionId: permissionId.get(name)!,
+      })),
+    );
+    await this.rolePermission.createMany({ data: links, skipDuplicates: true });
+    this.logger.log(`RBAC synced: ${roles.length} roles, ${links.length} role permissions`);
   }
 }
-
