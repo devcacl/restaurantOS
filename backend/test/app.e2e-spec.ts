@@ -217,6 +217,32 @@ describe('RestaurantOS API (e2e)', () => {
     });
   });
 
+  describe('stock', () => {
+    const stockOf = async () =>
+      (
+        await prisma.inventory.findUniqueOrThrow({
+          where: { branchId_productId: { branchId: waiter.user.branchId, productId } },
+        })
+      ).quantity;
+
+    it('a sale takes stock out and a cancel before cooking puts it back', async () => {
+      const before = await stockOf();
+      const res = await http
+        .post(`/api/v1/branches/${waiter.user.branchId}/orders`)
+        .set(auth(waiter.accessToken))
+        .send({ items: [{ productId, quantity: 3 }] })
+        .expect(201);
+      expect(await stockOf()).toBe(before - 3);
+
+      await http
+        .patch(`/api/v1/orders/${res.body.data.id}/status`)
+        .set(auth(owner.accessToken))
+        .send({ status: 'CANCELLED' })
+        .expect(200);
+      expect(await stockOf()).toBe(before);
+    });
+  });
+
   describe('realtime', () => {
     const connect = (token?: string) =>
       new Promise<{ socket: Socket; connected: boolean }>((resolve) => {

@@ -22,6 +22,53 @@ export async function releaseTableIfIdle(tx: Prisma.TransactionClient, tableId: 
 
 export const roundMoney = (n: number) => Math.round(n * 100) / 100;
 
+/** Orders cancelled before the kitchen started give their stock back. */
+const RESTOCK_ON_CANCEL = ['PENDING', 'CONFIRMED'];
+
+type StockRow = { id: string; branchId: string; productId: string; quantity: number; minimumStock: number };
+
+/**
+ * Moves stock for every item of an order in one statement per product, so
+ * two orders at once cannot both read the old quantity. Products without an
+ * inventory row (e.g. dishes made to order) are not tracked and are skipped.
+ * Returns the rows that ended at or under their minimum.
+ */
+export async function moveStockForOrder(
+  tx: Prisma.TransactionClient,
+  order: { id: string; branchId: string; items: Array<{ productId: string; quantity: number }> },
+  direction: 'OUT' | 'IN',
+  userId: string | null,
+): Promise<StockRow[]> {
+  const perProduct = new Map<string, number>();
+  for (const item of order.items) {
+    perProduct.set(item.productId, (perProduct.get(item.productId) ?? 0) + item.quantity);
+  }
+
+  const low: StockRow[] = [];
+  for (const [productId, qty] of perProduct) {
+    const delta = direction === 'OUT' ? -qty : qty;
+    const [row] = await tx.$queryRaw<StockRow[]>`
+      UPDATE "inventory"
+      SET quantity = GREATEST(quantity + ${delta}, 0), "updatedAt" = NOW()
+      WHERE "branchId" = ${order.branchId} AND "productId" = ${productId}
+      RETURNING id, "branchId", "productId", quantity, "minimumStock"`;
+    if (!row) continue;
+    await tx.inventoryMovement.create({
+      data: {
+        inventoryId: row.id,
+        type: direction,
+        quantity: qty,
+        reason: direction === 'OUT' ? 'Sold' : 'Order cancelled before cooking',
+        referenceType: 'ORDER',
+        referenceId: order.id,
+        createdBy: userId,
+      },
+    });
+    if (direction === 'OUT' && row.quantity <= row.minimumStock) low.push(row);
+  }
+  return low;
+}
+
 export const VALID_TRANSITIONS: Record<string, string[]> = {
   PENDING: ['CONFIRMED', 'CANCELLED'],
   CONFIRMED: ['PREPARING', 'CANCELLED'],
@@ -155,11 +202,14 @@ export class OrdersService {
       if (data.tableId) {
         await tx.table.update({ where: { id: data.tableId }, data: { status: 'OCCUPIED' } });
       }
-      return created;
+      const lowStock = await moveStockForOrder(tx, created, 'OUT', waiterId);
+      return { ...created, lowStock };
     });
 
-    this.realtimeGateway.emitOrderUpdate(branchId, order);
-    return order;
+    const { lowStock, ...created } = order;
+    this.realtimeGateway.emitOrderUpdate(branchId, created);
+    for (const row of lowStock) this.realtimeGateway.emitLowStockWarning(branchId, row);
+    return created;
   }
 
   async updateStatus(id: string, newStatus: OrderStatus) {
@@ -189,6 +239,9 @@ export class OrdersService {
         where: { id },
         include: { items: true, table: true },
       });
+      if (newStatus === 'CANCELLED' && RESTOCK_ON_CANCEL.includes(order.status)) {
+        await moveStockForOrder(tx, row, 'IN', null);
+      }
       // Free the table once its last open order is closed.
       if ((newStatus === 'COMPLETED' || newStatus === 'CANCELLED') && order.tableId) {
         await releaseTableIfIdle(tx, order.tableId);

@@ -21,6 +21,27 @@ export function redactSecrets(value: unknown): unknown {
   return value;
 }
 
+/** Most specific segment first: /orders/:id/payments is a PAYMENT. */
+const ENTITIES: Array<[string, string]> = [
+  ['payments', 'PAYMENT'],
+  ['movements', 'INVENTORY'],
+  ['inventory', 'INVENTORY'],
+  ['purchases', 'PURCHASE'],
+  ['suppliers', 'SUPPLIER'],
+  ['orders', 'ORDER'],
+  ['images', 'PRODUCT'],
+  ['products', 'PRODUCT'],
+  ['categories', 'CATEGORY'],
+  ['tables', 'TABLE'],
+  ['users', 'USER'],
+  ['restaurants', 'RESTAURANT'],
+];
+
+export function entityFromPath(path: string): string {
+  const segments = path.split('/');
+  return ENTITIES.find(([segment]) => segments.includes(segment))?.[1] ?? 'OTHER';
+}
+
 @Injectable()
 export class AuditLogInterceptor implements NestInterceptor {
   constructor(private prisma: PrismaService) {}
@@ -41,12 +62,9 @@ export class AuditLogInterceptor implements NestInterceptor {
     // Login and register carry credentials and are not tenant changes.
     if (path.includes('/auth/')) return next.handle();
 
-    let entity = 'UNKNOWN';
-    if (path.includes('orders')) entity = 'ORDER';
-    else if (path.includes('products')) entity = 'PRODUCT';
-    else if (path.includes('inventory')) entity = 'INVENTORY';
-    else if (path.includes('purchases')) entity = 'PURCHASE';
-    else if (path.includes('restaurants')) entity = 'RESTAURANT';
+    const entity = entityFromPath(path);
+    const action =
+      method === 'DELETE' ? 'DELETE' : /\/(status|receive)$/.test(path) ? 'STATUS_CHANGE' : method === 'POST' ? 'CREATE' : 'UPDATE';
 
     return next.handle().pipe(
       tap(async (response) => {
@@ -55,9 +73,9 @@ export class AuditLogInterceptor implements NestInterceptor {
             data: {
               restaurantId: user?.restaurantId || null,
               userId: user?.userId || null,
-              action: method === 'POST' ? 'CREATE' : method === 'DELETE' ? 'DELETE' : 'UPDATE',
+              action,
               entity,
-              entityId: response?.data?.id || null,
+              entityId: response?.data?.id || req.params?.id || null,
               newValues: JSON.stringify(redactSecrets(req.body || {})),
               ipAddress: req.ip || req.connection?.remoteAddress,
               userAgent: req.headers?.['user-agent'] || '',

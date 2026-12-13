@@ -59,15 +59,23 @@ export class TablesService {
     });
   }
 
+  private openOrders(tableId: string) {
+    return this.prisma.order.count({
+      where: { tableId, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+    });
+  }
+
   async update(id: string, data: UpdateTableDto) {
+    // A table with an unpaid bill cannot be marked free by hand; paying or
+    // cancelling its orders frees it.
+    if (data.status === 'AVAILABLE' && (await this.openOrders(id)) > 0) {
+      throw new ConflictException('Table has open orders: charge or cancel them first');
+    }
     return this.prisma.table.update({ where: { id }, data });
   }
 
   async remove(id: string) {
-    const open = await this.prisma.order.count({
-      where: { tableId: id, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
-    });
-    if (open > 0) throw new ConflictException('Table has open orders');
+    if ((await this.openOrders(id)) > 0) throw new ConflictException('Table has open orders');
     return this.prisma.table.delete({ where: { id } });
   }
 }

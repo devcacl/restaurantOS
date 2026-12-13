@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsIn, IsNumber, IsOptional, IsPositive, IsString, MaxLength } from 'class-validator';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
@@ -40,7 +41,10 @@ export class CreatePaymentDto {
 
 @Injectable()
 export class PaymentsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private realtime: RealtimeGateway,
+  ) {}
 
   async findByOrder(orderId: string) {
     const data = await this.prisma.payment.findMany({
@@ -59,7 +63,7 @@ export class PaymentsService {
    * "exceeds remaining balance" instead of charging twice.
    */
   async processPayment(orderId: string, data: CreatePaymentDto) {
-    return this.prisma.$transaction(async (tx) => {
+    const { payment, closedOrder } = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "orders" WHERE id = ${orderId} FOR UPDATE`;
 
       const order = await tx.order.findUnique({
@@ -90,15 +94,21 @@ export class PaymentsService {
         },
       });
 
+      let closedOrder = null;
       if (amount === remaining) {
-        await tx.order.update({
+        closedOrder = await tx.order.update({
           where: { id: orderId },
           data: { status: 'COMPLETED', completedAt: new Date() },
+          include: { items: true, table: true },
         });
         if (order.tableId) await releaseTableIfIdle(tx, order.tableId);
       }
-      return payment;
+      return { payment, closedOrder };
     });
+
+    // Tell the kitchen and POS screens the ticket is closed and the table is free.
+    if (closedOrder) this.realtime.emitOrderUpdate(closedOrder.branchId, closedOrder);
+    return payment;
   }
 }
 
