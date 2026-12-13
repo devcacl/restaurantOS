@@ -36,15 +36,16 @@ const RESTOCK_ON_CANCEL = ['PENDING', 'CONFIRMED'];
 type StockRow = { id: string; branchId: string; productId: string; quantity: number; minimumStock: number };
 
 /**
- * Moves stock for every item of an order in one statement per product, so
- * two orders at once cannot both read the old quantity. Products without an
- * inventory row (e.g. dishes made to order) are not tracked and are skipped.
- * Returns the rows that ended at or under their minimum.
+ * Takes stock out for every item of an order, one statement per product so
+ * two orders at once cannot both read the old quantity. Stock never goes
+ * below zero, and each movement records what was really taken (which can be
+ * less than what was sold), so a cancel can give back exactly that.
+ * Products without an inventory row (e.g. dishes made to order) are not
+ * tracked and are skipped. Returns the rows that ended at or under their minimum.
  */
-export async function moveStockForOrder(
+export async function takeStockForOrder(
   tx: Prisma.TransactionClient,
   order: { id: string; branchId: string; items: Array<{ productId: string; quantity: number }> },
-  direction: 'OUT' | 'IN',
   userId: string | null,
 ): Promise<StockRow[]> {
   const perProduct = new Map<string, number>();
@@ -54,27 +55,71 @@ export async function moveStockForOrder(
 
   const low: StockRow[] = [];
   for (const [productId, qty] of perProduct) {
-    const delta = direction === 'OUT' ? -qty : qty;
-    const [row] = await tx.$queryRaw<StockRow[]>`
-      UPDATE "inventory"
-      SET quantity = GREATEST(quantity + ${delta}, 0), "updatedAt" = NOW()
-      WHERE "branchId" = ${order.branchId} AND "productId" = ${productId}
-      RETURNING id, "branchId", "productId", quantity, "minimumStock"`;
+    const [row] = await tx.$queryRaw<Array<StockRow & { taken: number }>>`
+      WITH before AS (
+        SELECT id, quantity FROM "inventory"
+        WHERE "branchId" = ${order.branchId} AND "productId" = ${productId}
+        FOR UPDATE
+      )
+      UPDATE "inventory" AS i
+      SET quantity = GREATEST(i.quantity - ${qty}, 0), "updatedAt" = NOW()
+      FROM before
+      WHERE i.id = before.id
+      RETURNING i.id, i."branchId", i."productId", i.quantity, i."minimumStock",
+                before.quantity - i.quantity AS taken`;
     if (!row) continue;
+    const { taken, ...stock } = row;
+    if (taken > 0) {
+      await tx.inventoryMovement.create({
+        data: {
+          inventoryId: row.id,
+          type: 'OUT',
+          quantity: taken,
+          reason: 'Sold',
+          referenceType: 'ORDER',
+          referenceId: order.id,
+          createdBy: userId,
+        },
+      });
+    }
+    if (stock.quantity <= stock.minimumStock) low.push(stock);
+  }
+  return low;
+}
+
+/**
+ * Gives back what an order took, read from its own stock movements rather
+ * than from its items, so a sale that was clamped at zero is not turned into
+ * extra stock on cancel.
+ */
+export async function returnStockForOrder(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  userId: string | null,
+): Promise<void> {
+  const movements = await tx.inventoryMovement.findMany({
+    where: { referenceType: 'ORDER', referenceId: orderId },
+  });
+  const net = new Map<string, number>();
+  for (const m of movements) {
+    const sign = m.type === 'OUT' ? 1 : m.type === 'IN' ? -1 : 0;
+    net.set(m.inventoryId, (net.get(m.inventoryId) ?? 0) + sign * m.quantity);
+  }
+  for (const [inventoryId, qty] of net) {
+    if (qty <= 0) continue;
+    await tx.inventory.update({ where: { id: inventoryId }, data: { quantity: { increment: qty } } });
     await tx.inventoryMovement.create({
       data: {
-        inventoryId: row.id,
-        type: direction,
+        inventoryId,
+        type: 'IN',
         quantity: qty,
-        reason: direction === 'OUT' ? 'Sold' : 'Order cancelled before cooking',
+        reason: 'Order cancelled before cooking',
         referenceType: 'ORDER',
-        referenceId: order.id,
+        referenceId: orderId,
         createdBy: userId,
       },
     });
-    if (direction === 'OUT' && row.quantity <= row.minimumStock) low.push(row);
   }
-  return low;
 }
 
 export const VALID_TRANSITIONS: Record<string, string[]> = {
@@ -215,7 +260,7 @@ export class OrdersService {
       if (data.tableId) {
         await tx.table.update({ where: { id: data.tableId }, data: { status: 'OCCUPIED' } });
       }
-      const lowStock = await moveStockForOrder(tx, created, 'OUT', waiterId);
+      const lowStock = await takeStockForOrder(tx, created, waiterId);
       return { ...created, lowStock };
     });
 
@@ -253,7 +298,7 @@ export class OrdersService {
         include: { items: true, table: true },
       });
       if (newStatus === 'CANCELLED' && RESTOCK_ON_CANCEL.includes(order.status)) {
-        await moveStockForOrder(tx, row, 'IN', null);
+        await returnStockForOrder(tx, row.id, null);
       }
       // Free the table once its last open order is closed.
       if ((newStatus === 'COMPLETED' || newStatus === 'CANCELLED') && order.tableId) {

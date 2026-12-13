@@ -287,6 +287,24 @@ describe('RestaurantOS API (e2e)', () => {
         .expect(200);
       expect(await stockOf()).toBe(before);
     });
+
+    it('a cancel gives back only what the sale really took', async () => {
+      const where = { branchId_productId: { branchId: waiter.user.branchId, productId } };
+      await prisma.inventory.update({ where, data: { quantity: 1 } });
+      const res = await http
+        .post(`/api/v1/branches/${waiter.user.branchId}/orders`)
+        .set(auth(waiter.accessToken))
+        .send({ items: [{ productId, quantity: 5 }] })
+        .expect(201);
+      expect(await stockOf()).toBe(0);
+
+      await http
+        .patch(`/api/v1/orders/${res.body.data.id}/status`)
+        .set(auth(owner.accessToken))
+        .send({ status: 'CANCELLED' })
+        .expect(200);
+      expect(await stockOf()).toBe(1);
+    });
   });
 
   describe('realtime', () => {
