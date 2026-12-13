@@ -6,48 +6,48 @@ import {
   Delete,
   Body,
   Param,
-  UseGuards,
   ForbiddenException,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { UsersService } from './users.service';
+import { AuthenticatedUser } from '../auth/user-context';
 import { CreateUserDto, UpdateUserDto } from './dto/users.dto';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
 @ApiTags('Users & Staff')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@TenantProtected()
+@RequirePermissions('users.manage')
 @Controller('users')
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
 
-  private checkAdmin(user: any) {
-    if (!user.roles?.includes('OWNER') && !user.roles?.includes('ADMIN')) {
-      throw new ForbiddenException('Only restaurant owners or administrators can perform this action');
+  /** Only an owner can make someone else an owner. */
+  private assertCanGrant(roleName: string | undefined, user: AuthenticatedUser) {
+    if (roleName === 'OWNER' && !user.roles.includes('OWNER')) {
+      throw new ForbiddenException('Only an owner can grant the OWNER role');
     }
   }
 
   @ApiOperation({ summary: 'List all staff members for the restaurant' })
   @Get()
-  async findAll(@CurrentUser() user: any) {
-    this.checkAdmin(user);
+  async findAll(@CurrentUser() user: AuthenticatedUser) {
     const data = await this.usersService.findAll(user.restaurantId);
     return { data };
   }
 
   @ApiOperation({ summary: 'Get details of a specific staff member' })
   @Get(':id')
-  async findOne(@Param('id') id: string, @CurrentUser() user: any) {
-    this.checkAdmin(user);
+  async findOne(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
     const data = await this.usersService.findOne(id, user.restaurantId);
     return { data };
   }
 
   @ApiOperation({ summary: 'Create a new staff member' })
   @Post()
-  async create(@Body() dto: CreateUserDto, @CurrentUser() user: any) {
-    this.checkAdmin(user);
+  async create(@Body() dto: CreateUserDto, @CurrentUser() user: AuthenticatedUser) {
+    this.assertCanGrant(dto.roleName, user);
     const data = await this.usersService.create(dto, user.restaurantId);
     return { data };
   }
@@ -57,17 +57,16 @@ export class UsersController {
   async update(
     @Param('id') id: string,
     @Body() dto: UpdateUserDto,
-    @CurrentUser() user: any,
+    @CurrentUser() user: AuthenticatedUser,
   ) {
-    this.checkAdmin(user);
+    this.assertCanGrant(dto.roleName, user);
     const data = await this.usersService.update(id, dto, user.restaurantId);
     return { data };
   }
 
   @ApiOperation({ summary: 'Delete a staff member' })
   @Delete(':id')
-  async remove(@Param('id') id: string, @CurrentUser() user: any) {
-    this.checkAdmin(user);
+  async remove(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
     const data = await this.usersService.remove(id, user.restaurantId, user.userId);
     return { data };
   }

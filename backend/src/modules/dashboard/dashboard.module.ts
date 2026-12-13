@@ -1,75 +1,76 @@
 import { Injectable, Module } from '@nestjs/common';
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { Controller, Get, Param, Query } from '@nestjs/common';
+import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { TenantProtected } from '../../common/decorators/tenant-protected.decorator';
 
 @Injectable()
 export class DashboardService {
   constructor(private prisma: PrismaService) {}
 
+  /**
+   * KPIs computed in the database (count/sum/group by) instead of loading
+   * every order into memory, which would get slower with each sale.
+   */
   async getDashboardData(restaurantId: string, branchId?: string) {
-    const whereOrder: any = { restaurantId };
-    if (branchId) whereOrder.branchId = branchId;
+    const orderWhere: Prisma.OrderWhereInput = { restaurantId, ...(branchId && { branchId }) };
+    const branchFilter = branchId ? Prisma.sql`AND "branchId" = ${branchId}` : Prisma.empty;
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
-    const [orders, activeTables, inventoryItems, products] = await Promise.all([
-      this.prisma.order.findMany({
-        where: whereOrder,
-        include: { items: true },
+    const [byStatus, completed, activeTables, lowStock, totalProducts, timeline] = await Promise.all([
+      this.prisma.order.groupBy({ by: ['status'], where: orderWhere, _count: { _all: true } }),
+      this.prisma.order.aggregate({
+        where: { ...orderWhere, status: 'COMPLETED' },
+        _sum: { total: true },
+        _count: { _all: true },
       }),
       this.prisma.table.count({
-        where: branchId ? { branchId, status: 'OCCUPIED' } : { status: 'OCCUPIED' },
+        where: { status: 'OCCUPIED', branch: { restaurantId }, ...(branchId && { branchId }) },
       }),
-      this.prisma.inventory.findMany({
-        where: branchId ? { branchId } : {},
-        include: { product: true },
-      }),
-      this.prisma.product.findMany({
-        where: { restaurantId, deletedAt: null },
-      }),
+      this.prisma.$queryRaw<Array<{ count: bigint }>>`
+        SELECT COUNT(*)::bigint AS count FROM "inventory" i
+        JOIN "branches" b ON b.id = i."branchId"
+        WHERE b."restaurantId" = ${restaurantId}
+          ${branchId ? Prisma.sql`AND i."branchId" = ${branchId}` : Prisma.empty}
+          AND i.quantity <= i."minimumStock"`,
+      this.prisma.product.count({ where: { restaurantId, deletedAt: null } }),
+      this.prisma.$queryRaw<Array<{ date: string; revenue: number }>>`
+        SELECT to_char(date_trunc('day', "createdAt"), 'YYYY-MM-DD') AS date,
+               SUM(total)::float AS revenue
+        FROM "orders"
+        WHERE "restaurantId" = ${restaurantId} ${branchFilter}
+          AND status = 'COMPLETED' AND "createdAt" >= ${since}
+        GROUP BY 1 ORDER BY 1`,
     ]);
 
-    const completedOrders = orders.filter((o) => o.status === 'COMPLETED');
-    const cancelledOrders = orders.filter((o) => o.status === 'CANCELLED');
-    const sales = completedOrders.reduce((sum, o) => sum + o.total, 0);
-    const averageOrderValue = completedOrders.length > 0 ? sales / completedOrders.length : 0;
-
-    const lowStockProducts = inventoryItems.filter((i) => i.quantity <= i.minimumStock).length;
-
-    // Build chart timeline data
-    const salesByDay: Record<string, number> = {};
-    completedOrders.forEach((o) => {
-      const day = o.createdAt.toISOString().split('T')[0];
-      salesByDay[day] = (salesByDay[day] || 0) + o.total;
-    });
-
-    const timeline = Object.entries(salesByDay).map(([date, revenue]) => ({
-      date,
-      revenue,
-    }));
+    const count = (status: string) => byStatus.find((s) => s.status === status)?._count._all ?? 0;
+    const sales = completed._sum.total ?? 0;
+    const completedOrders = completed._count._all;
 
     return {
       sales,
-      orders: orders.length,
-      completedOrders: completedOrders.length,
-      cancelledOrders: cancelledOrders.length,
-      averageOrderValue,
+      orders: byStatus.reduce((sum, s) => sum + s._count._all, 0),
+      completedOrders,
+      cancelledOrders: count('CANCELLED'),
+      averageOrderValue: completedOrders > 0 ? Math.round((sales / completedOrders) * 100) / 100 : 0,
       activeTables,
-      lowStockProducts,
-      totalProducts: products.length,
+      lowStockProducts: Number(lowStock[0]?.count ?? 0),
+      totalProducts,
       timeline,
     };
   }
 }
 
 @ApiTags('Dashboard & Reports')
-@ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@TenantProtected()
 @Controller()
 export class DashboardController {
   constructor(private dashboardService: DashboardService) {}
 
   @ApiOperation({ summary: 'Get dashboard KPI analytics' })
+  @RequirePermissions('dashboard.read')
   @Get('restaurants/:restaurantId/dashboard')
   async getDashboard(
     @Param('restaurantId') restaurantId: string,

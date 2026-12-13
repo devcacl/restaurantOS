@@ -143,6 +143,7 @@ export class UsersService {
 
     // Create Branch link if branchId is provided
     if (dto.branchId) {
+      await this.assertBranch(dto.branchId, restaurantId);
       await this.prisma.branchUser.create({
         data: {
           userId: user.id,
@@ -152,6 +153,12 @@ export class UsersService {
     }
 
     return this.findOne(user.id, restaurantId);
+  }
+
+  /** Staff can only be assigned to branches of their own restaurant. */
+  private async assertBranch(branchId: string, restaurantId: string) {
+    const branch = await this.prisma.branch.findFirst({ where: { id: branchId, restaurantId } });
+    if (!branch) throw new NotFoundException('Branch not found');
   }
 
   async update(id: string, dto: UpdateUserDto, restaurantId: string) {
@@ -244,6 +251,7 @@ export class UsersService {
       });
 
       if (dto.branchId) {
+        await this.assertBranch(dto.branchId, restaurantId);
         await this.prisma.branchUser.create({
           data: {
             userId: id,
