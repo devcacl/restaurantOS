@@ -1,13 +1,27 @@
 import {
   Injectable,
   NotFoundException,
-  BadRequestException,
   UnprocessableEntityException,
+  ConflictException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { CreateOrderDto, OrderStatus } from './dto/orders.dto';
 
-const VALID_TRANSITIONS: Record<string, string[]> = {
+/** Prices are stored as floats; round to cents so totals do not drift. */
+export const OPEN_STATUSES = ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'DELIVERED'];
+
+export async function releaseTableIfIdle(tx: Prisma.TransactionClient, tableId: string) {
+  const open = await tx.order.count({ where: { tableId, status: { in: OPEN_STATUSES } } });
+  if (open === 0) {
+    await tx.table.update({ where: { id: tableId }, data: { status: 'AVAILABLE' } });
+  }
+}
+
+export const roundMoney = (n: number) => Math.round(n * 100) / 100;
+
+export const VALID_TRANSITIONS: Record<string, string[]> = {
   PENDING: ['CONFIRMED', 'CANCELLED'],
   CONFIRMED: ['PREPARING', 'CANCELLED'],
   PREPARING: ['READY', 'CANCELLED'],
@@ -76,76 +90,78 @@ export class OrdersService {
     return order;
   }
 
-  async create(branchId: string, waiterId: string, data: { tableId?: string; customerId?: string; items: Array<{ productId: string; quantity: number; notes?: string }>; notes?: string }) {
+  async create(branchId: string, waiterId: string, data: CreateOrderDto) {
     const branch = await this.prisma.branch.findUnique({ where: { id: branchId } });
     if (!branch) throw new NotFoundException('Branch not found');
 
-    if (!data.items || data.items.length === 0) {
-      throw new BadRequestException('Order must contain at least one product item');
+    // Every id in the body must belong to this branch's restaurant, or a
+    // waiter could sell another tenant's products or seat another's table.
+    const productIds = [...new Set(data.items.map((i) => i.productId))];
+    const products = await this.prisma.product.findMany({
+      where: {
+        id: { in: productIds },
+        restaurantId: branch.restaurantId,
+        deletedAt: null,
+        status: 'AVAILABLE',
+      },
+    });
+    const productMap = new Map(products.map((p) => [p.id, p]));
+    const missing = productIds.filter((id) => !productMap.has(id));
+    if (missing.length > 0) {
+      throw new NotFoundException(`Products not available: ${missing.join(', ')}`);
     }
 
-    const productIds = data.items.map((i) => i.productId);
-    const products = await this.prisma.product.findMany({
-      where: { id: { in: productIds } },
-    });
+    if (data.tableId) {
+      const table = await this.prisma.table.findFirst({ where: { id: data.tableId, branchId } });
+      if (!table) throw new NotFoundException('Table not found');
+    }
+    if (data.customerId) {
+      const customer = await this.prisma.customer.findFirst({
+        where: { id: data.customerId, restaurantId: branch.restaurantId },
+      });
+      if (!customer) throw new NotFoundException('Customer not found');
+    }
 
-    const productMap = new Map(products.map((p) => [p.id, p]));
-
-    let subtotal = 0;
     const orderItemsData = data.items.map((item) => {
-      const product = productMap.get(item.productId);
-      if (!product) throw new NotFoundException(`Product ${item.productId} not found`);
-
-      const itemSubtotal = product.price * item.quantity;
-      subtotal += itemSubtotal;
-
+      const product = productMap.get(item.productId)!;
       return {
         productId: product.id,
         productName: product.name,
         unitPrice: product.price,
         quantity: item.quantity,
-        subtotal: itemSubtotal,
+        subtotal: roundMoney(product.price * item.quantity),
         notes: item.notes,
       };
     });
+    const subtotal = roundMoney(orderItemsData.reduce((sum, i) => sum + i.subtotal, 0));
 
-    const total = subtotal;
-
-    const order = await this.prisma.order.create({
-      data: {
-        restaurantId: branch.restaurantId,
-        branchId: branch.id,
-        tableId: data.tableId,
-        customerId: data.customerId,
-        waiterId,
-        subtotal,
-        total,
-        notes: data.notes,
-        status: 'PENDING',
-        items: {
-          create: orderItemsData,
+    const order = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.order.create({
+        data: {
+          restaurantId: branch.restaurantId,
+          branchId: branch.id,
+          tableId: data.tableId,
+          customerId: data.customerId,
+          waiterId,
+          subtotal,
+          total: subtotal,
+          notes: data.notes,
+          status: 'PENDING',
+          items: { create: orderItemsData },
         },
-      },
-      include: {
-        items: true,
-        table: true,
-      },
+        include: { items: true, table: true },
+      });
+      if (data.tableId) {
+        await tx.table.update({ where: { id: data.tableId }, data: { status: 'OCCUPIED' } });
+      }
+      return created;
     });
 
-    if (data.tableId) {
-      await this.prisma.table.update({
-        where: { id: data.tableId },
-        data: { status: 'OCCUPIED' },
-      });
-    }
-
-    // Broadcast Realtime Event
     this.realtimeGateway.emitOrderUpdate(branchId, order);
-
     return order;
   }
 
-  async updateStatus(id: string, newStatus: string) {
+  async updateStatus(id: string, newStatus: OrderStatus) {
     const order = await this.findOne(id);
     const allowed = VALID_TRANSITIONS[order.status] || [];
 
@@ -155,31 +171,29 @@ export class OrdersService {
       );
     }
 
-    const updateData: any = { status: newStatus };
+    const updateData: Prisma.OrderUpdateManyMutationInput = { status: newStatus };
     if (newStatus === 'COMPLETED') updateData.completedAt = new Date();
     if (newStatus === 'CANCELLED') updateData.cancelledAt = new Date();
 
-    const updated = await this.prisma.order.update({
-      where: { id },
-      data: updateData,
-      include: { items: true, table: true },
-    });
-
-    if ((newStatus === 'COMPLETED' || newStatus === 'CANCELLED') && order.tableId) {
-      const remainingOrders = await this.prisma.order.count({
-        where: {
-          tableId: order.tableId,
-          status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'DELIVERED'] },
-        },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Optimistic lock: only update if nobody changed the status since we read it.
+      const { count } = await tx.order.updateMany({
+        where: { id, status: order.status },
+        data: updateData,
       });
-
-      if (remainingOrders === 0) {
-        await this.prisma.table.update({
-          where: { id: order.tableId },
-          data: { status: 'AVAILABLE' },
-        });
+      if (count === 0) {
+        throw new ConflictException('Order was changed by someone else, reload and try again');
       }
-    }
+      const row = await tx.order.findUniqueOrThrow({
+        where: { id },
+        include: { items: true, table: true },
+      });
+      // Free the table once its last open order is closed.
+      if ((newStatus === 'COMPLETED' || newStatus === 'CANCELLED') && order.tableId) {
+        await releaseTableIfIdle(tx, order.tableId);
+      }
+      return row;
+    });
 
     // Broadcast Realtime Event to KDS & POS
     this.realtimeGateway.emitOrderUpdate(order.branchId, updated);
