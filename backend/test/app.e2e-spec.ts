@@ -217,6 +217,46 @@ describe('RestaurantOS API (e2e)', () => {
     });
   });
 
+  describe('tables', () => {
+    it('frees the table when its last two bills are paid at the same time', async () => {
+      const branchId = waiter.user.branchId;
+      const table = await prisma.table.findFirstOrThrow({
+        where: { branchId, status: 'AVAILABLE' },
+        orderBy: { number: 'desc' },
+      });
+      const open = async () =>
+        (
+          await http
+            .post(`/api/v1/branches/${branchId}/orders`)
+            .set(auth(waiter.accessToken))
+            .send({ tableId: table.id, items: [{ productId, quantity: 1 }] })
+            .expect(201)
+        ).body.data as { id: string; total: number };
+      const first = await open();
+      const second = await open();
+
+      // Only this table's bill comes back, not the branch's other open orders
+      // (the demo seed always has one on another table).
+      const bill = await http
+        .get(`/api/v1/branches/${branchId}/orders?tableId=${table.id}&status=PENDING,CONFIRMED`)
+        .set(auth(waiter.accessToken))
+        .expect(200);
+      expect(bill.body.data.map((o: any) => o.id).sort()).toEqual([first.id, second.id].sort());
+
+      await Promise.all(
+        [first, second].map((o) =>
+          http
+            .post(`/api/v1/orders/${o.id}/payments`)
+            .set(auth(waiter.accessToken))
+            .send({ amount: o.total, method: 'CASH' })
+            .expect(201),
+        ),
+      );
+      const after = await prisma.table.findUniqueOrThrow({ where: { id: table.id } });
+      expect(after.status).toBe('AVAILABLE');
+    });
+  });
+
   describe('stock', () => {
     const stockOf = async () =>
       (

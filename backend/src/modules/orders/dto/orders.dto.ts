@@ -79,6 +79,11 @@ export class ListOrdersQueryDto {
   @IsIn(ORDER_STATUSES, { each: true })
   status?: OrderStatus[];
 
+  /** Only this table's orders, e.g. to build its bill. */
+  @IsOptional()
+  @IsUUID()
+  tableId?: string;
+
   @IsOptional()
   @Type(() => Number)
   @IsInt()

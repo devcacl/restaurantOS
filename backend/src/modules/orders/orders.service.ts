@@ -10,16 +10,24 @@ import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { CreateOrderDto, OrderStatus } from './dto/orders.dto';
 import { PUBLIC_USER_SELECT } from '../auth/user-context';
 
-/** Prices are stored as floats; round to cents so totals do not drift. */
 export const OPEN_STATUSES = ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'DELIVERED'];
 
+/**
+ * Frees a table once it has no open orders. The table row is locked first,
+ * so when the last two bills of a table close at the same moment the second
+ * transaction waits for the first to commit and then counts zero open orders.
+ * Without the lock each one sees the other's order as still open and the
+ * table stays OCCUPIED forever.
+ */
 export async function releaseTableIfIdle(tx: Prisma.TransactionClient, tableId: string) {
+  await tx.$queryRaw`SELECT id FROM "tables" WHERE id = ${tableId} FOR UPDATE`;
   const open = await tx.order.count({ where: { tableId, status: { in: OPEN_STATUSES } } });
   if (open === 0) {
     await tx.table.update({ where: { id: tableId }, data: { status: 'AVAILABLE' } });
   }
 }
 
+/** Prices are stored as floats; round to cents so totals do not drift. */
 export const roundMoney = (n: number) => Math.round(n * 100) / 100;
 
 /** Orders cancelled before the kitchen started give their stock back. */
@@ -86,13 +94,18 @@ export class OrdersService {
     private realtimeGateway: RealtimeGateway,
   ) {}
 
-  async findAllByBranch(branchId: string, query: { status?: string[]; page?: number; limit?: number }) {
+  async findAllByBranch(
+    branchId: string,
+    query: { status?: string[]; tableId?: string; page?: number; limit?: number },
+  ) {
     const page = Number(query.page) || 1;
     const limit = Number(query.limit) || 50;
     const skip = (page - 1) * limit;
 
     const where: any = { branchId };
     if (query.status?.length) where.status = { in: query.status };
+    // Scoped by branchId above, so another restaurant's table id matches nothing.
+    if (query.tableId) where.tableId = query.tableId;
 
     const [items, total] = await Promise.all([
       this.prisma.order.findMany({
