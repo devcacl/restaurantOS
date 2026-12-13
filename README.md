@@ -21,15 +21,15 @@ rebuilt every night, so feel free to break things.
 
 ## Stack
 
-- **API:** NestJS 10, Prisma 5, PostgreSQL (Supabase), JWT auth, Socket.IO
+- **API:** NestJS 10, Prisma 5, PostgreSQL, JWT auth, Socket.IO
 - **Web:** React 18, Vite, Tailwind CSS
-- **Infra:** Docker, GitHub Actions, Render (API + static site), Supabase (Postgres)
+- **Infra:** Docker, GitHub Actions, Render (API + static site), Neon (Postgres)
 
 ```mermaid
 graph LR
   Web["React SPA<br/>(Render static site)"] -->|REST /api/v1| API["NestJS API<br/>(Render web service)"]
   Web -->|Socket.IO /realtime| API
-  API -->|Prisma| DB[("PostgreSQL<br/>(Supabase)")]
+  API -->|Prisma| DB[("PostgreSQL<br/>(Neon)")]
   GH["GitHub Actions"] -->|tests on every PR| API
   GH -->|nightly demo reset| DB
 ```
@@ -116,9 +116,14 @@ payments, stock movements and socket authentication.
 
 ## Deploy your own
 
-1. Create a free Supabase project and copy two connection strings from
-   *Connect*: the transaction pooler (port 6543, add `?pgbouncer=true`) as
-   `DATABASE_URL`, and the session pooler (port 5432) as `DIRECT_URL`.
+Any Postgres works; the live demo uses Neon's free plan.
+
+1. Create a Neon project in AWS us-east-1 and copy two connection strings:
+   the pooled one (host contains `-pooler`) as `DATABASE_URL` and the direct
+   one as `DIRECT_URL`. End both with `?sslmode=require&connect_timeout=15`,
+   and add `&pgbouncer=true` to the pooled one.
+   With Supabase instead, use the transaction pooler (port 6543,
+   `?pgbouncer=true`) and the session pooler (port 5432).
 2. In Render, choose *New → Blueprint* and pick this repository. Fill in
    `DATABASE_URL`, `DIRECT_URL`, `CORS_ORIGINS` (the static site's URL) and
    `VITE_API_URL` (the API's URL). `JWT_SECRET` is generated for you.

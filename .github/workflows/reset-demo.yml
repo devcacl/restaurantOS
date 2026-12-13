@@ -1,6 +1,6 @@
 # Rebuilds the public demo restaurant every night, so whatever visitors did
-# during the day is wiped. The daily write also keeps the free Supabase
-# project from being paused for inactivity.
+# during the day is wiped. On Supabase's free plan, the daily write also
+# keeps the project from being paused for inactivity.
 name: Reset demo data
 
 on:

@@ -1,10 +1,13 @@
 # Render Blueprint: one free API service and one free static site.
-# The database lives on Supabase (Render's free Postgres expires after 30 days).
+# The database is an external Postgres (Neon in the live demo), because
+# Render's free Postgres expires after 30 days.
 services:
   - type: web
     name: restaurantos-api
     runtime: node
     plan: free
+    # Same area as the database (Neon AWS us-east-1) to keep queries fast.
+    region: virginia
     rootDir: backend
     # Dev dependencies are needed to compile TypeScript.
     buildCommand: npm ci --include=dev && npx prisma generate && npm run build
