@@ -1,0 +1,53 @@
+# Render Blueprint: one free API service and one free static site.
+# The database lives on Supabase (Render's free Postgres expires after 30 days).
+services:
+  - type: web
+    name: restaurantos-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    # Dev dependencies are needed to compile TypeScript.
+    buildCommand: npm ci --include=dev && npx prisma generate && npm run build
+    # Free instances have no pre-deploy step, so migrations run on start.
+    # `migrate deploy` only applies pending migrations and is a no-op otherwise.
+    startCommand: npx prisma migrate deploy && node dist/main
+    healthCheckPath: /api/v1/health
+    # Deploy main only after the GitHub Actions checks pass.
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+
+  - type: web
+    name: restaurantos-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: VITE_API_URL
+        sync: false
+    routes:
+      # Single-page app: let React Router handle every path.
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: SAMEORIGIN
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable

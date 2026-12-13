@@ -1,0 +1,42 @@
+# Rebuilds the public demo restaurant every night, so whatever visitors did
+# during the day is wiped. The daily write also keeps the free Supabase
+# project from being paused for inactivity.
+name: Reset demo data
+
+on:
+  schedule:
+    - cron: '0 8 * * *' # 03:00 in Bogotá
+  workflow_dispatch:
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    # Do nothing on forks or before the secrets exist.
+    if: github.repository_owner == 'devcacl'
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DIRECT_URL: ${{ secrets.DIRECT_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Check the secrets are set
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$DIRECT_URL" ]; then
+            echo "::error::Add DATABASE_URL and DIRECT_URL as repository secrets."
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma migrate deploy
+      - run: npm run prisma:seed
